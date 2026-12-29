@@ -14,7 +14,8 @@ Angles needed
 -------------
 * Minimum: 3 views — front + ~45 degrees each way.
 * Recommended: 5 views — front, both 3/4 views, both profiles.
-* Optional extras: slight up/down tilts.
+* Ideal: + moderate face-up and face-down tilts (~25-30 degrees, still
+  facing the camera) for the crown/forehead slope and under-chin — 7 total.
 The back of the head is never captured this way (same as a Face ID scan);
 it is inferred with the hair shell.
 
@@ -64,7 +65,33 @@ def yaw_ratio(lm):
     return float((pt(1)[0] - mid[0]) / dist)
 
 
-def angle_slot(ratio):
+def pitch_ratio(pts):
+    """Y-component of the face-plane normal (eye axis x forehead->chin axis),
+    pts in pixel units (x right, y down, z away from camera).
+
+    Frontal faces sit near +0.25 (anatomical forehead slope); tilting the
+    face down pushes it toward +0.7 at ~25-30 degrees, face-up drops it
+    through 0 toward -0.2. Measured on real portrait landmarks.
+    """
+    h = pts[263] - pts[33]
+    v = pts[152] - pts[10]
+    n = np.cross(h, v)
+    ln = np.linalg.norm(n)
+    if ln < 1e-12:
+        return 0.25
+    n = n / ln
+    if n[2] > 0:  # want the normal pointing toward the camera (-z)
+        n = -n
+    return float(n[1])
+
+
+def angle_slot(ratio, pitch=None):
+    # tilt slots only near front yaw
+    if pitch is not None and abs(ratio) < 0.22:
+        if pitch < 0.02:
+            return "faceUp"
+        if pitch > 0.50:
+            return "faceDown"
     a = abs(ratio)
     if a < 0.18:
         return "front"
@@ -219,12 +246,14 @@ def detect_views(image_paths):
             h, w = arr.shape[0], arr.shape[1]
             pts = np.array([[l.x * w, l.y * h, l.z * w] for l in lm], dtype=np.float64)
             ratio = yaw_ratio(lm)
+            pitch = pitch_ratio(pts)
+            slot = angle_slot(ratio, pitch)
             views.append({
                 "path": path, "img": img, "pts": pts, "size": (w, h),
-                "yaw_ratio": ratio, "slot": angle_slot(ratio),
+                "yaw_ratio": ratio, "pitch_ratio": pitch, "slot": slot,
                 "norm": np.array([[l.x, l.y] for l in lm], dtype=np.float64),
             })
-            print(f"  {os.path.basename(path)}: yaw_ratio={ratio:+.2f} slot={angle_slot(ratio)}")
+            print(f"  {os.path.basename(path)}: yaw_ratio={ratio:+.2f} pitch={pitch:+.2f} slot={slot}")
     return views
 
 
@@ -236,8 +265,9 @@ def reconstruct(image_paths, out_dir, reference_hint=None):
         print("ERROR: no faces detected in any image.", file=sys.stderr)
         return 1
 
-    # reference = most frontal view (unless --reference forces one)
-    views.sort(key=lambda v: abs(v["yaw_ratio"]))
+    # reference = most frontal, level view (unless --reference forces one):
+    # tilt views sort last so a face-up/down photo never becomes the reference
+    views.sort(key=lambda v: (v["slot"] in ("faceUp", "faceDown"), abs(v["yaw_ratio"])))
     ref = views[0]
     if reference_hint:
         for v in views:
@@ -343,7 +373,11 @@ def reconstruct(image_paths, out_dir, reference_hint=None):
             zlo, zhi = np.percentile(ref_pts[:, 2], [0.5, 99.5])
             aligned[:, 2] = np.clip(aligned[:, 2], zlo - 0.25 * ref_face_w, zhi + 0.25 * ref_face_w)
             yaw_rad = float(np.clip(view["yaw_ratio"] * 1.75, -1.75, 1.75))
-            to_cam = np.array([np.sin(yaw_rad), 0.0, -np.cos(yaw_rad)])
+            # face-down capture sees the head from above-front: camera at -y
+            # relative to the face (y down in this frame), vs the +0.25 baseline
+            p_dev = float(np.clip((view.get("pitch_ratio", 0.25) - 0.25) * 1.2, -0.65, 0.65))
+            to_cam = np.array([np.sin(yaw_rad), -p_dev, -np.cos(yaw_rad)])
+            to_cam = to_cam / (np.linalg.norm(to_cam) or 1.0)
             facing = np.clip(ref_normals @ to_cam, 0.0, 1.0)
             sigma = max(np.percentile(residuals, 70), 1e-6)
             w = (facing ** 1.5 + 0.05) * np.exp(-(residuals ** 2) / (2 * (2.0 * sigma) ** 2))
@@ -358,6 +392,7 @@ def reconstruct(image_paths, out_dir, reference_hint=None):
         view_info.append({
             "image": os.path.basename(view["path"]),
             "yaw_ratio": round(view["yaw_ratio"], 3),
+            "pitch_ratio": round(view.get("pitch_ratio", 0.25), 3),
             "slot": view["slot"],
             "is_reference": view is ref,
             "mean_weight": round(float(w.mean()), 3),
@@ -610,7 +645,7 @@ def reconstruct(image_paths, out_dir, reference_hint=None):
                 f"Kd {sr/255:.3f} {sg/255:.3f} {sb/255:.3f}\nKs 0.04 0.04 0.04\nNs 14\n")
 
     slots_present = sorted({v["slot"] for v in views})
-    all_slots = ["front", "left45", "right45", "leftProfile", "rightProfile"]
+    all_slots = ["front", "left45", "right45", "leftProfile", "rightProfile", "faceUp", "faceDown"]
     report = {
         "views": view_info,
         "slots_present": slots_present,
@@ -618,7 +653,7 @@ def reconstruct(image_paths, out_dir, reference_hint=None):
         "landmarks": len(fused),
         "triangles": len(tris),
         "depth_gain": 1.28,
-        "note": "Minimum viable capture is front + both 45-degree views; both profiles are recommended.",
+        "note": "Minimum viable capture is front + both 45-degree views; both profiles recommended; face-up/face-down tilts ideal.",
     }
     with open(os.path.join(out_dir, "report.json"), "w") as f:
         json.dump(report, f, indent=2)
@@ -630,13 +665,13 @@ def reconstruct(image_paths, out_dir, reference_hint=None):
     if report["slots_missing"]:
         print(f"Slots still missing (recommended): {report['slots_missing']}")
     else:
-        print("All five angle slots covered — full multi-view capture.")
+        print("All seven angle slots covered — full multi-view capture.")
     return 0
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("images", nargs="*", help="Photos at different angles (front, ±45°, profiles…). Defaults to assets/reference/*.jpg")
+    ap.add_argument("images", nargs="*", help="Photos at different angles (front, ±45°, profiles, face-up/down tilts…). Defaults to assets/reference/*.jpg")
     ap.add_argument("--input-dir", help="Folder of angle photos (alternative to positional images)")
     ap.add_argument("--out", default=None, help="Output folder (default: <repo>/assets/reconstructed)")
     ap.add_argument("--reference", default=None, help="Substring of the filename to force as the reference (most frontal) view")

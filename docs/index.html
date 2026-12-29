@@ -53,8 +53,9 @@
 
     <hr>
     <h2>Live camera build (Face ID-style)</h2>
-    <p class="sub">Capture <b>5 angles</b> — front, both 45°, both profiles. Minimum 3 (front + both 45°).
-      The back of the head is inferred (even Face ID never photographs it).
+    <p class="sub">Capture <b>7 angles</b> — front, both 45°, both profiles, plus a moderate
+      face-up and face-down tilt (~30°, not full ceiling/floor) for the crown and under-chin.
+      Minimum 3 (front + both 45°). The back of the head is inferred (even Face ID never photographs it).
       Current photo build covers: <b>front + right 45°</b> — profiles will sharpen the sides.
       No need to click anything mid-turn: enable <b>Auto-capture</b> or record a
       <b>sweep</b> and just rotate your head slowly — each angle grabs itself.</p>
@@ -73,6 +74,12 @@
       <div class="gz" data-slot="rightProfile" style="left:82%;width:18%">R90</div>
       <div class="gmarker" id="gmarker"></div>
     </div>
+    <div class="gauge" id="pgauge" aria-hidden="true">
+      <div class="gz" data-slot="faceUp" style="left:0%;width:40%">FACE UP ↑</div>
+      <div class="gz" data-slot="front" style="left:40%;width:31%">LEVEL</div>
+      <div class="gz" data-slot="faceDown" style="left:71%;width:29%">FACE DOWN ↓</div>
+      <div class="gmarker" id="pmarker"></div>
+    </div>
 
     <div class="slots" id="slots">
       <span class="slot" data-slot="front">Front</span>
@@ -80,6 +87,8 @@
       <span class="slot" data-slot="left45">Left 45°</span>
       <span class="slot" data-slot="rightProfile">Right profile</span>
       <span class="slot" data-slot="leftProfile">Left profile</span>
+      <span class="slot" data-slot="faceUp">Face up</span>
+      <span class="slot" data-slot="faceDown">Face down</span>
     </div>
 
     <label class="check"><input type="checkbox" id="tgl-auto"> Auto-capture angles (hands-free)</label>

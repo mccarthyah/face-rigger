@@ -9,16 +9,21 @@ A Godot 4.8 project with two heads:
    Toggle it off in the panel to fall back to the sculpted rig.
 2. **Sculpted rig** — a fully parametric mesh (generated in
    `scripts/main.gd`) with brow, eye, nose, mouth, moustache/goatee, hair,
-   surgical-cap and glasses rigs and the full slider panel (head shape,
-   features, hair & beard, skin, expression/pose, scene).
+surgical-cap and glasses rigs and the full slider panel (head shape,
+features, hair & beard, skin, expression/pose, scene).
 
 **How many angles does the photo head need?** Minimum **3 views** — front +
 both 45° turns. Recommended **5** — add both ±90° profiles (they sharpen the
-sides of the head and the ears). The back of the head is never photographed
-(even a Face ID scan doesn't see it), so it's inferred as a hair shell. The
-current build uses portrait photos: front + right 45° are covered; capturing
-the missing left 45° and both profiles improves the sides. The web viewer
-below can capture all five live from your webcam, Face ID-style.
+sides of the head and the ears). Ideal **7** — add a moderate face-up tilt and
+a face-down tilt (~25–30°, still facing the camera, not full ceiling/floor):
+yaw views can't see the crown-to-forehead slope or the underside of the
+chin/jaw, so those stay inferred without the tilts. The back of the head is
+never photographed (even a Face ID scan doesn't see it), so it's inferred as
+a hair shell. The current build uses portrait photos: front + right 45° are
+covered; capturing the missing left 45°, both profiles and both tilts improves
+the sides, crown and chin. The web viewer below can capture all seven live
+from your webcam, Face ID-style (auto-capture / sweep recording with live
+yaw + tilt gauges).
 
 ## Likeness defaults (read from your photos)
 
@@ -105,7 +110,8 @@ A Three.js page that loads the same reconstructed mesh Godot uses
 (`assets/reconstructed/face.obj` + `texture.jpg`), with orbit/zoom and
 sliders for head width/height/depth, jaw drop, smile, brow raise, pose and
 light. It also has a **live camera mode**: webcam + MediaPipe FaceMesh
-(captures front / ±45° / ±90° guided by a live yaw readout), then fuses the
+(captures front / ±45° / ±90° / face-up / face-down guided by live yaw +
+tilt gauges, hands-free via auto-capture or sweep recording), then fuses the
 angles in JavaScript (affine alignment + depth transfer + Delaunay mesh +
 per-view texture atlas — the same algorithm as the Python tool) into a fresh
 head on the spot. Three.js/MediaPipe/d3-delaunay load from CDN, so it needs
@@ -124,7 +130,7 @@ published Pages build).
 pip install mediapipe==0.10.21 numpy==1.26.4 scipy==1.11.4 Pillow \
     --no-deps opencv-python-headless==4.10.0.84   # pinned stack, see tool docstring
 python3 tools/reconstruct_from_photos.py front.jpg left45.jpg right45.jpg \
-    left_profile.jpg right_profile.jpg --reference front.jpg
+    left_profile.jpg right_profile.jpg face_up.jpg face_down.jpg --reference front.jpg
 ```
 
 Outputs `face.obj`/`face.mtl`/`texture.jpg`/`hair_texture.png`/

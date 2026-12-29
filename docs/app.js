@@ -294,19 +294,41 @@ applyParams();
    ================================================================ */
 const video = $('cam');
 let camStream = null, faceMeshSolver = null, solverBusy = false;
-let latestLM = null, latestYaw = null, latestSlot = null;
-const SLOT_LABEL = { front: 'Front', right45: 'Right 45°', left45: 'Left 45°', rightProfile: 'Right profile', leftProfile: 'Left profile' };
-const captures = new Map(); // slot -> {canvas, pts:Float32Array, W, H, yaw}
+let latestLM = null, latestYaw = null, latestPitch = null, latestSlot = null;
+const SLOT_LABEL = { front: 'Front', right45: 'Right 45°', left45: 'Left 45°', rightProfile: 'Right profile', leftProfile: 'Left profile', faceUp: 'Face up', faceDown: 'Face down' };
+const captures = new Map(); // slot -> {canvas, pts:Float32Array, W, H, yaw, pitch}
 
-function slotForRatio(r) {
+function slotForRatio(r, p) {
   // user-perspective labels: raw ratio < 0 means the user turned to THEIR right
+  // pitch slots only near front yaw; p = face-normal tilt (front baseline ~+0.25,
+  // ~25° face-up ≈ -0.18, ~25° face-down ≈ +0.68 — measured on real landmarks)
+  if (p !== null && p !== undefined && Math.abs(r) < 0.22) {
+    if (p < 0.02) return 'faceUp';
+    if (p > 0.50) return 'faceDown';
+  }
   const a = Math.abs(r);
   if (a < 0.13) return 'front';
   if (a < 0.60) return r < 0 ? 'right45' : 'left45';
   return r < 0 ? 'rightProfile' : 'leftProfile';
 }
-const SLOT_CENTER = { front: 0, right45: -0.35, left45: 0.35, rightProfile: -0.85, leftProfile: 0.85 };
-const SLOT_TOL = { front: 0.10, right45: 0.16, left45: 0.16, rightProfile: 0.24, leftProfile: 0.24 };
+// per-slot pose windows: yaw/pitch centres + tolerances (pitch centre = front baseline 0.25)
+const SLOT_POSE = {
+  front:         { yaw: 0,     yawTol: 0.10, pitch: 0.25,  pitchTol: 0.20 },
+  right45:       { yaw: -0.35, yawTol: 0.16, pitch: 0.25,  pitchTol: 9 },
+  left45:        { yaw: 0.35,  yawTol: 0.16, pitch: 0.25,  pitchTol: 9 },
+  rightProfile:  { yaw: -0.85, yawTol: 0.24, pitch: 0.25,  pitchTol: 9 },
+  leftProfile:   { yaw: 0.85,  yawTol: 0.24, pitch: 0.25,  pitchTol: 9 },
+  faceUp:        { yaw: 0,     yawTol: 0.20, pitch: -0.18, pitchTol: 0.22 },
+  faceDown:      { yaw: 0,     yawTol: 0.20, pitch: 0.68,  pitchTol: 0.22 },
+};
+const TOTAL_SLOTS = Object.keys(SLOT_POSE).length;
+function slotCloseness(slot, yaw, pitch) { // <= 1 means inside the slot's pose window
+  const p = SLOT_POSE[slot];
+  if (!p) return 9;
+  const dy = Math.abs(yaw - p.yaw) / p.yawTol;
+  const dp = (pitch === null || pitch === undefined) ? 0 : Math.abs(pitch - p.pitch) / p.pitchTol;
+  return Math.max(dy, dp);
+}
 let autoCap = false, recording = false, recStart = 0, dwellSlot = null, dwellStart = 0;
 const lastAutoAt = {};
 function yawRatio(lm) {
@@ -314,6 +336,22 @@ function yawRatio(lm) {
   const midX = (eL.x + eR.x) / 2;
   const d = Math.hypot(eR.x - eL.x, eR.y - eL.y) || 1e-6;
   return (nose.x - midX) / d;
+}
+function pitchRatio(lm, aspect) {
+  // y-component of the face-plane normal (eye axis x forehead->chin axis):
+  // front ≈ +0.25 (anatomical forehead slope), face-down grows toward +0.7,
+  // face-up drops through 0 toward -0.2. Coordinates: x right, y down, z away.
+  const a = aspect || 4 / 3;
+  const P = i => [lm[i].x, lm[i].y * a, lm[i].z];
+  const eL = P(33), eR = P(263), fore = P(10), chin = P(152);
+  const h = [eR[0] - eL[0], eR[1] - eL[1], eR[2] - eL[2]];
+  const v = [chin[0] - fore[0], chin[1] - fore[1], chin[2] - fore[2]];
+  let n = [h[1] * v[2] - h[2] * v[1], h[2] * v[0] - h[0] * v[2], h[0] * v[1] - h[1] * v[0]];
+  const len = Math.hypot(n[0], n[1], n[2]);
+  if (!len) return 0.25;
+  n = n.map(x => x / len);
+  if (n[2] > 0) n = n.map(x => -x); // want the normal pointing toward the camera (-z)
+  return n[1];
 }
 function refreshSlotChips() {
   document.querySelectorAll('.slot').forEach(el => {
@@ -339,15 +377,28 @@ function updateGuide() {
   else if (!has('rightProfile')) txt = 'Now turn slowly to your RIGHT — hold the 45° and the full profile.';
   else if (!has('leftProfile')) txt = 'Now turn slowly to your LEFT — hold the 45° and the full profile.';
   else if (!has('right45') || !has('left45')) txt = 'Almost there — drift back through the 45° angles.';
-  else txt = 'All 5 angles captured ✓ — hit “Build head”.';
+  else if (!has('faceUp')) txt = 'Now tilt your face UP — chin raised, looking toward the ceiling…';
+  else if (!has('faceDown')) txt = 'Now tilt your face DOWN — chin tucked, looking at the floor…';
+  else txt = 'All 7 angles captured ✓ — hit “Build head”.';
   g.textContent = txt;
 }
 function updateGauge() {
   const m = $('gmarker'); if (!m) return;
-  if (!latestLM || latestYaw === null || latestYaw === undefined) { m.style.display = 'none'; return; }
+  const pm = $('pmarker');
+  if (!latestLM || latestYaw === null || latestYaw === undefined) {
+    m.style.display = 'none';
+    if (pm) pm.style.display = 'none';
+    return;
+  }
   m.style.display = 'block';
   const r = Math.max(-1.1, Math.min(1.1, latestYaw));
   m.style.left = ((1.1 - r) / 2.2 * 100) + '%';
+  if (pm) {
+    if (latestPitch === null || latestPitch === undefined) { pm.style.display = 'none'; return; }
+    pm.style.display = 'block';
+    const p = Math.max(-0.6, Math.min(0.95, latestPitch));
+    pm.style.left = ((p + 0.6) / 1.55 * 100) + '%';
+  }
 }
 function frameSharpness(canvas) {
   const w = 96, h = 72;
@@ -373,7 +424,7 @@ function snapshotCapture(slot) {
     pts[i * 3 + 1] = latestLM[i].y * H;
     pts[i * 3 + 2] = latestLM[i].z * W;
   }
-  return { canvas: c, pts, W, H, yaw: latestYaw, slot, sharpness: frameSharpness(c) };
+  return { canvas: c, pts, W, H, yaw: latestYaw, pitch: latestPitch, slot, sharpness: frameSharpness(c) };
 }
 function stopSweep() {
   recording = false;
@@ -386,30 +437,30 @@ function maybeAutoCapture(now) {
   if (recording && now - recStart > 15000) stopSweep();
   if (!latestLM || !latestSlot) return;
   if (!autoCap && !recording) return;
-  const slot = latestSlot, center = SLOT_CENTER[slot];
-  const closeness = Math.abs(latestYaw - center);
-  if (closeness > SLOT_TOL[slot]) { dwellSlot = null; return; }
+  const slot = latestSlot;
+  const closeness = slotCloseness(slot, latestYaw, latestPitch);
+  if (closeness > 1) { dwellSlot = null; return; }
   if (dwellSlot !== slot) { dwellSlot = slot; dwellStart = now; return; }
   if (now - dwellStart < 300) return;
   if (lastAutoAt[slot] && now - lastAutoAt[slot] < 1200) return;
   const prev = captures.get(slot);
   if (prev && !recording) {
-    const prevClose = Math.abs(prev.yaw - center);
-    if (closeness > prevClose - 0.04) return; // already have a centered capture
+    const prevClose = slotCloseness(slot, prev.yaw, prev.pitch);
+    if (closeness > prevClose - 0.18) return; // already have a well-centred capture
   }
   const cap = snapshotCapture(slot);
   if (!cap) return;
   if (prev) {
-    const prevClose = Math.abs(prev.yaw - center);
-    const betterCenter = closeness < prevClose - 0.03;
-    const sharper = recording && closeness < prevClose + 0.06 && cap.sharpness > (prev.sharpness || 0) * 1.2;
+    const prevClose = slotCloseness(slot, prev.yaw, prev.pitch);
+    const betterCenter = closeness < prevClose - 0.13;
+    const sharper = recording && closeness < prevClose + 0.25 && cap.sharpness > (prev.sharpness || 0) * 1.2;
     if (!betterCenter && !sharper) return;
   }
   const isNew = !prev;
   captures.set(slot, cap);
   lastAutoAt[slot] = now;
   refreshSlotChips();
-  if (isNew) status(`Auto-captured ${SLOT_LABEL[slot]} (${captures.size}/5 angles).`);
+  if (isNew) status(`Auto-captured ${SLOT_LABEL[slot]} (${captures.size}/${TOTAL_SLOTS} angles).`);
 }
 $('camStart').addEventListener('click', async () => {
   if (camStream) { // stop
@@ -418,7 +469,7 @@ $('camStart').addEventListener('click', async () => {
     $('camStart').textContent = 'Start camera';
     $('capture').disabled = true;
     $('yawReadout').textContent = 'Camera off.';
-    latestSlot = null;
+    latestSlot = null; latestPitch = null;
     if (recording) { recording = false; $('sweepBtn').textContent = 'Record head sweep'; }
     updateGauge();
     refreshSlotChips();
@@ -438,11 +489,12 @@ $('camStart').addEventListener('click', async () => {
         if (list && list[0]) {
           latestLM = list[0];
           latestYaw = yawRatio(latestLM);
-          latestSlot = slotForRatio(latestYaw);
-          $('yawReadout').textContent = `Yaw ${latestYaw >= 0 ? '+' : ''}${latestYaw.toFixed(2)} → ${SLOT_LABEL[latestSlot]}`;
+          latestPitch = pitchRatio(latestLM, video.videoHeight && video.videoWidth ? video.videoHeight / video.videoWidth : 4 / 3);
+          latestSlot = slotForRatio(latestYaw, latestPitch);
+          $('yawReadout').textContent = `Yaw ${latestYaw >= 0 ? '+' : ''}${latestYaw.toFixed(2)} · Tilt ${latestPitch >= 0 ? '+' : ''}${latestPitch.toFixed(2)} → ${SLOT_LABEL[latestSlot]}`;
           $('capture').disabled = false;
         } else {
-          latestLM = null; latestSlot = null;
+          latestLM = null; latestSlot = null; latestPitch = null;
           $('yawReadout').textContent = 'No face in frame — look at the camera.';
           $('capture').disabled = true;
         }
@@ -485,7 +537,7 @@ $('sweepBtn').addEventListener('click', () => {
   if (recording) { stopSweep(); return; }
   recording = true; recStart = performance.now();
   $('sweepBtn').textContent = 'Stop sweep';
-  status('Sweep recording — turn your head slowly to your RIGHT (pause at the profile), back through front, then slowly LEFT. Auto-stops after 15 s.');
+  status('Sweep recording — turn slowly RIGHT (pause at the profile), back through front, slowly LEFT, then back to centre and tilt face-up, then face-down. Auto-stops after 15 s.');
 });
 window.addEventListener('keydown', e => {
   if (e.code === 'Space' && camStream && latestLM && latestSlot && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)) {
@@ -605,7 +657,10 @@ $('buildHead').addEventListener('click', () => {
 function buildHead() {
   if (typeof d3 === 'undefined' || !d3.Delaunay) throw new Error('d3-delaunay failed to load (CDN).');
   const views = [...captures.entries()].map(([slot, v]) => ({ slot, ...v }));
-  let ref = views.find(v => v.slot === 'front') || views.reduce((a, b) => Math.abs(b.yaw) < Math.abs(a.yaw) ? b : a);
+  const yawViews = views.filter(v => v.slot !== 'faceUp' && v.slot !== 'faceDown');
+  let ref = views.find(v => v.slot === 'front')
+    || (yawViews.length ? yawViews.reduce((a, b) => Math.abs(b.yaw) < Math.abs(a.yaw) ? b : a) : null)
+    || views.reduce((a, b) => Math.abs(b.yaw) < Math.abs(a.yaw) ? b : a);
   const N = 478;
   const refPts = ref.pts;
   const refFaceW = percentile(Array.from({ length: N }, (_, i) => refPts[i * 3]), 98) - percentile(Array.from({ length: N }, (_, i) => refPts[i * 3]), 2);
@@ -689,11 +744,16 @@ function buildHead() {
       mask = nm;
     }
     const yawR = Math.max(-1.75, Math.min(1.75, view.yaw * 1.75));
-    const toCam = [Math.sin(yawR), 0, -Math.cos(yawR)];
+    // pitch: face-down capture sees the head from above-front => camera sits at -y
+    // relative to the face (y is down in fused space); deviation from the +0.25 baseline
+    const pDev = Math.max(-0.65, Math.min(0.65, (((view.pitch ?? 0.25) - 0.25) * 1.2)));
+    const toCam0 = [Math.sin(yawR), -pDev, -Math.cos(yawR)];
+    const toLen = Math.hypot(toCam0[0], toCam0[1], toCam0[2]) || 1;
+    const toCam = toCam0.map(x => x / toLen);
     const sigma = Math.max(percentile(residuals, 70), 1e-6);
     const w = new Float32Array(N);
     for (let i = 0; i < N; i++) {
-      const fn = normals[i * 3] * toCam[0] + normals[i * 3 + 2] * toCam[2];
+      const fn = normals[i * 3] * toCam[0] + normals[i * 3 + 1] * toCam[1] + normals[i * 3 + 2] * toCam[2];
       const facing = Math.max(0, Math.min(1, fn));
       let wi = (Math.pow(facing, 1.5) + 0.05) * Math.exp(-(residuals[i] ** 2) / (2 * (2 * sigma) ** 2));
       const dRef = Math.hypot(aligned[i * 3] - refPts[i * 3], aligned[i * 3 + 1] - refPts[i * 3 + 1], aligned[i * 3 + 2] - refPts[i * 3 + 2]);
@@ -880,6 +940,6 @@ function buildHead() {
   fitHeight(group);
   registerFaceMesh(faceMeshNew);
   applyParams();
-  status(`Built a new head from ${views.length} angle(s): ${views.map(v => SLOT_LABEL[v.slot]).join(', ')}. Drag to inspect; capture both profiles for the sharpest sides.`);
+  status(`Built a new head from ${views.length} angle(s): ${views.map(v => SLOT_LABEL[v.slot]).join(', ')}. Drag to inspect; profiles sharpen the sides, tilts sharpen forehead and chin.`);
 }
 refreshSlotChips();
