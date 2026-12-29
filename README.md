@@ -150,6 +150,49 @@ Outputs `face.obj`/`face.mtl`/`texture.jpg`/`hair_texture.png`/
 else — Godot and the web viewer pick the files up automatically). The report
 lists which angle slots your photo set covers.
 
+## iPhone LiDAR / TrueDepth scans (optional, not yet integrated)
+
+**Current status: not used.** Everything so far is RGB photos + MediaPipe
+landmarks; depth is estimated (MediaPipe pseudo-z, measured multi-view
+fusion, and shaping/carving passes). No scan files (`.usdz`/`.ply`/LiDAR
+exports) exist in the repo or Drive yet.
+
+**Able to use, yes — with caveats about which sensor:**
+
+- **Rear LiDAR** (iPhone 12 Pro and later Pro/Pro Max, iPad Pro 2020+):
+  coarse and room-oriented (~256×192 depth, heavily smoothed, ~1 m minimum
+  distance in most apps, cm-level accuracy). Good for overall head shape,
+  true scale, ears/hair/back/neck coverage — **not** fine enough alone for
+  eyelids/sockets/nose detail. Capture with a helper scanning you seated
+  (Polycam/Scaniverse Object/Space mode, ~1–1.5 m, slow orbit, neutral
+  expression, glasses off, even light) and export **OBJ or PLY** (textured
+  mesh preferred; USDZ also possible but needs conversion).
+- **Front TrueDepth** (Face ID sensor, all Face-ID iPhones): designed for
+  faces — 640×480 depth at ~1 mm noise at 40 cm, and ARKit exposes a tracked
+  face mesh + blend shapes. This is the right sensor for socket/nose/ear
+  detail, but Apple doesn't hand out a personalized depth *scan* — getting
+  raw TrueDepth frames out requires a custom iOS app (ARKit session →
+  recorded depth/colour/intrinsics → TSDF reconstruction, e.g. the
+  experimental open-source "Facer" project; not yet device-verified).
+- **Photogrammetry** (RealityKit Object Capture): dense photo set →
+  textured USDZ on a supported iOS device or a Mac with a capable GPU; if
+  the source images carry depth, RealityKit uses it for real-world scale.
+- **Portrait-mode HEIC originals**: iPhone Portrait photos embed a depth
+  map — but only in the HEIC original; JPEG/PNG exports (like the current
+  reference portraits) strip it. Re-exporting originals would give a
+  frontal depth map for free.
+
+**Planned integration (hybrid, preferred over wholesale replacement):**
+take a scan mesh, align it to the fused landmark mesh (similarity +
+trimmed ICP, seeded by face width/centroid), then sample the scan surface
+along each landmark's normal to *correct the fused xyz* before smoothing,
+socket carving and densification. This keeps the current topology, morph
+sliders, eyeballs and texture atlas, while replacing estimated depth with
+measured depth — and gains ears/back-of-head coverage the landmark mesh
+can't see. To start: export one textured OBJ/PLY head scan (helper-scanned)
+and drop it in Drive/the repo; the importer will be built against that
+real file.
+
 ## GitHub Pages
 
 The playable web build is published at
