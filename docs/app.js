@@ -99,6 +99,7 @@ let headGroup = null;                  // meshes (replaced by live builds)
 let faceMesh = null;                   // mesh receiving morphs
 let faceBase = null;                   // Float32Array copy of base positions
 let faceBox = null;                    // {minX..} for morph zones
+let faceNormalGroups = null;           // vertex groups sharing a base position (smooth normals)
 
 const texLoader = new THREE.TextureLoader();
 function srgbTex(url) {
@@ -159,6 +160,18 @@ function registerFaceMesh(mesh) {
   eyeBand.sort((a, b) => a - b);
   const zAnchor = eyeBand.length ? eyeBand[Math.floor(eyeBand.length / 2)] : (maxZ + minZ) / 2;
   faceBox = { minX, maxX, minY, maxY, maxZ, minZ, W: maxX - minX, H: H0, cx: (minX + maxX) / 2, zAnchor };
+  // group duplicated vertices that share a base position, so applyMorphs can
+  // average their (flat) face normals into smooth vertex normals
+  {
+    const posMap = new Map(), groups = [];
+    for (let v = 0; v < faceBase.length / 3; v++) {
+      const key = faceBase[v * 3].toFixed(3) + ',' + faceBase[v * 3 + 1].toFixed(3) + ',' + faceBase[v * 3 + 2].toFixed(3);
+      let g = posMap.get(key);
+      if (g === undefined) { g = groups.length; posMap.set(key, g); groups.push([]); }
+      groups[g].push(v);
+    }
+    faceNormalGroups = groups.filter(g => g.length > 1);
+  }
   applyMorphs();
 }
 
@@ -202,6 +215,20 @@ function applyMorphs() {
   }
   pos.needsUpdate = true;
   faceMesh.geometry.computeVertexNormals();
+  // smooth normals: average face normals across duplicated vertices that
+  // share a base position (keeps the densified surface from looking faceted)
+  const nAttr = faceMesh.geometry.getAttribute('normal');
+  if (nAttr && faceNormalGroups) {
+    const na = nAttr.array;
+    for (const g of faceNormalGroups) {
+      let x = 0, y = 0, z = 0;
+      for (const v of g) { x += na[v * 3]; y += na[v * 3 + 1]; z += na[v * 3 + 2]; }
+      const l = Math.hypot(x, y, z) || 1;
+      x /= l; y /= l; z /= l;
+      for (const v of g) { na[v * 3] = x; na[v * 3 + 1] = y; na[v * 3 + 2] = z; }
+    }
+    nAttr.needsUpdate = true;
+  }
 }
 
 let spinAngle = 0;
@@ -297,6 +324,12 @@ let camStream = null, faceMeshSolver = null, solverBusy = false;
 let latestLM = null, latestYaw = null, latestPitch = null, latestSlot = null;
 const SLOT_LABEL = { front: 'Front', right45: 'Right 45°', left45: 'Left 45°', rightProfile: 'Right profile', leftProfile: 'Left profile', faceUp: 'Face up', faceDown: 'Face down' };
 const captures = new Map(); // slot -> {canvas, pts:Float32Array, W, H, yaw, pitch}
+// dense sweep frames: every few degrees of head movement while recording or
+// auto-capturing; fused into the geometry at build time (texture still comes
+// from the <=7 slot captures)
+const denseFrames = [];
+const DENSE_CAP = 160;
+let lastDenseAt = 0, lastDenseYaw = null, lastDensePitch = null, denseFullWarned = false;
 
 function slotForRatio(r, p) {
   // user-perspective labels: raw ratio < 0 means the user turned to THEIR right
@@ -364,8 +397,8 @@ function refreshSlotChips() {
     el.classList.toggle('done', captures.has(s));
     el.classList.toggle('next', !captures.has(s) && s === latestSlot);
   });
-  $('buildHead').disabled = captures.size === 0;
-  $('clearCaps').disabled = captures.size === 0;
+  $('buildHead').disabled = captures.size === 0 && denseFrames.length === 0;
+  $('clearCaps').disabled = captures.size === 0 && denseFrames.length === 0;
   updateGuide();
 }
 function updateGuide() {
@@ -413,11 +446,13 @@ function frameSharpness(canvas) {
   }
   return sum / (w * h);
 }
-function snapshotCapture(slot) {
+function snapshotCapture(slot, dense = false) {
   if (!latestLM || !video.videoWidth) return null;
   const W = video.videoWidth, H = video.videoHeight;
-  const c = document.createElement('canvas'); c.width = W; c.height = H;
-  c.getContext('2d').drawImage(video, 0, 0);
+  const c = document.createElement('canvas');
+  if (dense) { c.width = 640; c.height = Math.round(640 * H / W); }
+  else { c.width = W; c.height = H; }
+  c.getContext('2d').drawImage(video, 0, 0, c.width, c.height);
   const pts = new Float32Array(478 * 3);
   for (let i = 0; i < 478 && i < latestLM.length; i++) {
     pts[i * 3] = latestLM[i].x * W;
@@ -430,8 +465,22 @@ function stopSweep() {
   recording = false;
   $('sweepBtn').textContent = 'Record head sweep';
   const have = [...captures.keys()].map(s => SLOT_LABEL[s]).join(', ') || 'none';
-  status(`Sweep stopped. Angles captured: ${have}.`);
+  status(`Sweep stopped — ${denseFrames.length} dense frames stored; angles: ${have}. Build fuses every frame.`);
   updateGuide();
+}
+function collectDenseFrame(now) {
+  if (lastDenseAt && now - lastDenseAt < 180) return;
+  if (lastDenseYaw !== null && Math.abs(latestYaw - lastDenseYaw) < 0.03 &&
+      Math.abs((latestPitch ?? 0.25) - (lastDensePitch ?? 0.25)) < 0.03) return;
+  if (denseFrames.length >= DENSE_CAP) {
+    if (!denseFullWarned) { denseFullWarned = true; status(`Dense frame store full (${DENSE_CAP}) — further movement is not stored.`); }
+    return;
+  }
+  const cap = snapshotCapture('sweep', true);
+  if (!cap) return;
+  denseFrames.push(cap);
+  lastDenseAt = now; lastDenseYaw = latestYaw; lastDensePitch = latestPitch;
+  refreshSlotChips();
 }
 function maybeAutoCapture(now) {
   if (recording && now - recStart > 15000) stopSweep();
@@ -500,6 +549,7 @@ $('camStart').addEventListener('click', async () => {
         }
         updateGauge();
         maybeAutoCapture(performance.now());
+        if ((recording || autoCap) && latestLM) collectDenseFrame(performance.now());
         refreshSlotChips();
       });
     }
@@ -546,7 +596,11 @@ window.addEventListener('keydown', e => {
     if (cap) { captures.set(latestSlot, cap); refreshSlotChips(); status(`Captured ${SLOT_LABEL[latestSlot]} (spacebar).`); }
   }
 });
-$('clearCaps').addEventListener('click', () => { captures.clear(); refreshSlotChips(); status('Captures cleared.'); });
+$('clearCaps').addEventListener('click', () => {
+  captures.clear();
+  denseFrames.length = 0; lastDenseAt = 0; lastDenseYaw = null; lastDensePitch = null; denseFullWarned = false;
+  refreshSlotChips(); status('Captures and sweep frames cleared.');
+});
 
 /* ----- small numeric helpers ----- */
 const percentile = (arr, q) => {
@@ -648,6 +702,98 @@ function meshFromFused(geo, mat) {
   return new THREE.Mesh(g, mat);
 }
 
+/* ----- mesh densification: midpoint subdivision with sparse barycentric
+   weights over the 478 landmarks (for UVs), interior smoothing, smooth normals ----- */
+function densifyMesh(pos478, trisIn, levels) {
+  let verts = [];
+  for (let i = 0; i < 478; i++) verts.push({ p: [pos478[i * 3], pos478[i * 3 + 1], pos478[i * 3 + 2]], w: [[i, 1]] });
+  let faces = trisIn.map((t, ti) => ({ idx: t.slice(), parent: ti }));
+  // original edges shared by two triangles (interior edges get Loop-style
+  // smoothing across the edge; boundary edges stay on the straight segment)
+  const edgeCount = new Map();
+  for (const t of trisIn) {
+    for (const [a, b] of [[t[0], t[1]], [t[1], t[2]], [t[2], t[0]]]) {
+      const k = a < b ? a + '_' + b : b + '_' + a;
+      edgeCount.set(k, (edgeCount.get(k) || 0) + 1);
+    }
+  }
+  const interiorEdges = new Set([...edgeCount.entries()].filter(([, c]) => c >= 2).map(([k]) => k));
+  const wAdd = (wa, wb) => {
+    const m = new Map();
+    for (const [i, w] of wa) m.set(i, (m.get(i) || 0) + w * 0.5);
+    for (const [i, w] of wb) m.set(i, (m.get(i) || 0) + w * 0.5);
+    return [...m.entries()].filter(([, w]) => Math.abs(w) > 1e-9);
+  };
+  for (let lev = 0; lev < levels; lev++) {
+    const edgeMap = new Map();
+    const mid = (a, b) => {
+      const k = a < b ? a + '_' + b : b + '_' + a;
+      let m = edgeMap.get(k);
+      if (m === undefined) {
+        m = verts.length;
+        edgeMap.set(k, m);
+        verts.push({
+          p: [(verts[a].p[0] + verts[b].p[0]) / 2, (verts[a].p[1] + verts[b].p[1]) / 2, (verts[a].p[2] + verts[b].p[2]) / 2],
+          w: wAdd(verts[a].w, verts[b].w),
+        });
+      }
+      return m;
+    };
+    const newFaces = [];
+    for (const f of faces) {
+      const [a, b, c] = f.idx;
+      const ab = mid(a, b), bc = mid(b, c), ca = mid(c, a);
+      newFaces.push(
+        { idx: [a, ab, ca], parent: f.parent },
+        { idx: [ab, b, bc], parent: f.parent },
+        { idx: [ca, bc, c], parent: f.parent },
+        { idx: [ab, bc, ca], parent: f.parent });
+    }
+    faces = newFaces;
+    // smooth new vertices toward their neighbour mean (at level 1 this is
+    // exactly the Loop subdivision rule for edge vertices): interior-edge
+    // vertices (support 2 on a shared original edge) and interior vertices
+    // (support >= 3) move; the 478 landmarks and boundary-edge vertices stay
+    // put, so landmark positions and the silhouette are preserved exactly
+    const adj = Array.from({ length: verts.length }, () => new Set());
+    for (const f of faces) {
+      const [a, b, c] = f.idx;
+      adj[a].add(b); adj[a].add(c); adj[b].add(a); adj[b].add(c); adj[c].add(a); adj[c].add(b);
+    }
+    const smoothable = verts.map(v => {
+      if (v.w.length >= 3) return true;
+      if (v.w.length === 2) {
+        const i = v.w[0][0], j = v.w[1][0];
+        return interiorEdges.has(i < j ? i + '_' + j : j + '_' + i);
+      }
+      return false;
+    });
+    for (let it = 0; it < 2; it++) {
+      const src = verts.map(v => v.p.slice());
+      verts.forEach((v, i) => {
+        if (!smoothable[i] || !adj[i].size) return;
+        let mx = 0, my = 0, mz = 0;
+        for (const j of adj[i]) { mx += src[j][0]; my += src[j][1]; mz += src[j][2]; }
+        const n = adj[i].size;
+        v.p = [src[i][0] + 0.5 * (mx / n - src[i][0]), src[i][1] + 0.5 * (my / n - src[i][1]), src[i][2] + 0.5 * (mz / n - src[i][2])];
+      });
+    }
+  }
+  const pos = new Float32Array(verts.length * 3), nor = new Float32Array(verts.length * 3);
+  verts.forEach((v, i) => { pos[i * 3] = v.p[0]; pos[i * 3 + 1] = v.p[1]; pos[i * 3 + 2] = v.p[2]; });
+  for (const f of faces) {
+    const pa = verts[f.idx[0]].p, pb = verts[f.idx[1]].p, pc = verts[f.idx[2]].p;
+    const u = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]], w = [pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]];
+    const n = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
+    for (const k of f.idx) { nor[k * 3] += n[0]; nor[k * 3 + 1] += n[1]; nor[k * 3 + 2] += n[2]; }
+  }
+  for (let i = 0; i < nor.length; i += 3) {
+    const l = Math.hypot(nor[i], nor[i + 1], nor[i + 2]) || 1;
+    nor[i] /= l; nor[i + 1] /= l; nor[i + 2] /= l;
+  }
+  return { pos, nor, faces, weights: verts.map(v => v.w) };
+}
+
 /* ----- the build ----- */
 $('buildHead').addEventListener('click', () => {
   try { buildHead(); }
@@ -656,7 +802,12 @@ $('buildHead').addEventListener('click', () => {
 
 function buildHead() {
   if (typeof d3 === 'undefined' || !d3.Delaunay) throw new Error('d3-delaunay failed to load (CDN).');
-  const views = [...captures.entries()].map(([slot, v]) => ({ slot, ...v }));
+  // geometry fuses the slot captures PLUS every dense sweep frame (dozens of
+  // observations per vertex along the whole turn); the texture atlas still
+  // uses only the <=7 slot captures (one cell each)
+  const texViews = [...captures.entries()].map(([slot, v]) => ({ slot, ...v }));
+  const views = [...texViews, ...denseFrames.map(v => ({ slot: 'sweep', ...v }))];
+  if (!views.length) throw new Error('No captures yet — enable Auto-capture or record a sweep and turn your head.');
   const yawViews = views.filter(v => v.slot !== 'faceUp' && v.slot !== 'faceDown');
   let ref = views.find(v => v.slot === 'front')
     || (yawViews.length ? yawViews.reduce((a, b) => Math.abs(b.yaw) < Math.abs(a.yaw) ? b : a) : null)
@@ -857,15 +1008,16 @@ function buildHead() {
   const noseZ = fused[5];
   tris = tris.filter(t => t.every(k => fused[k * 3 + 2] > noseZ - 0.12 * fw));
 
-  // texture atlas
-  const n = views.length;
+  // texture atlas (slot captures only; fall back to the most frontal frame)
+  if (!texViews.length) texViews.push(views.reduce((a, b) => (Math.abs(b.yaw) + Math.abs((b.pitch ?? 0.25) - 0.25)) < (Math.abs(a.yaw) + Math.abs((a.pitch ?? 0.25) - 0.25)) ? b : a));
+  const n = texViews.length;
   const cols = Math.ceil(Math.sqrt(n)), rows = Math.ceil(n / cols);
   const cell = 768, gut = 20, AW = cols * cell, AH = rows * cell;
   const atlas = document.createElement('canvas'); atlas.width = AW; atlas.height = AH;
   const actx = atlas.getContext('2d');
   actx.fillStyle = '#181818'; actx.fillRect(0, 0, AW, AH);
   const choice = new Int32Array(N), bestW = new Float32Array(N).fill(-1);
-  views.forEach((view, vi) => {
+  texViews.forEach((view, vi) => {
     const w = viewWeights.get(view);
     for (let i = 0; i < N; i++) {
       const sc = w[i] * (view === ref ? 1.35 : 1.0);
@@ -885,30 +1037,41 @@ function buildHead() {
     actx.drawImage(view.canvas, view._ox, view._oy, dw, dh);
     actx.restore();
   });
-  // per-face duplicated vertices with single-view UVs
-  const posArr = new Float32Array(tris.length * 9);
-  const uvArr = new Float32Array(tris.length * 6);
-  tris.forEach((t, ti) => {
+  // densify x16 (2 subdivision levels) and emit per-face duplicated vertices:
+  // each subdivided face takes its parent triangle's texture view, corner UVs
+  // come from the sparse barycentric weights over the 478 landmarks
+  const dens = densifyMesh(fused, tris, 2);
+  const posArr = new Float32Array(dens.faces.length * 9);
+  const uvArr = new Float32Array(dens.faces.length * 6);
+  const norArr = new Float32Array(dens.faces.length * 9);
+  const uvOf = (view, k) => {
+    const nx = view.pts[k * 3] / view.W, ny = view.pts[k * 3 + 1] / view.H;
+    return [(view._ox + nx * view._dw) / AW, 1 - (view._oy + ny * view._dh) / AH];
+  };
+  dens.faces.forEach((f, fi) => {
+    const parent = tris[f.parent];
     const votes = {};
-    for (const k of t) votes[choice[k]] = (votes[choice[k]] || 0) + bestW[k];
+    for (const k of parent) votes[choice[k]] = (votes[choice[k]] || 0) + bestW[k];
     const vi = parseInt(Object.keys(votes).reduce((a, b) => votes[a] >= votes[b] ? a : b));
-    const view = views[vi];
-    t.forEach((k, ci) => {
-      const o = (ti * 3 + ci) * 3;
-      posArr[o] = fused[k * 3]; posArr[o + 1] = -fused[k * 3 + 1]; posArr[o + 2] = -fused[k * 3 + 2];
-      const nx = view.pts[k * 3] / view.W, ny = view.pts[k * 3 + 1] / view.H;
-      const uo = (ti * 3 + ci) * 2;
-      uvArr[uo] = (view._ox + nx * view._dw) / AW;
-      uvArr[uo + 1] = 1 - (view._oy + ny * view._dh) / AH;
+    const view = texViews[vi];
+    f.idx.forEach((sv, ci) => {
+      const o = (fi * 3 + ci) * 3;
+      posArr[o] = dens.pos[sv * 3]; posArr[o + 1] = -dens.pos[sv * 3 + 1]; posArr[o + 2] = -dens.pos[sv * 3 + 2];
+      norArr[o] = dens.nor[sv * 3]; norArr[o + 1] = -dens.nor[sv * 3 + 1]; norArr[o + 2] = -dens.nor[sv * 3 + 2];
+      let u = 0, v = 0;
+      for (const [li, w] of dens.weights[sv]) { const [uu, vv] = uvOf(view, li); u += w * uu; v += w * vv; }
+      const uo = (fi * 3 + ci) * 2;
+      uvArr[uo] = u; uvArr[uo + 1] = v;
     });
   });
   const faceGeo = new THREE.BufferGeometry();
   faceGeo.setAttribute('position', new THREE.BufferAttribute(posArr, 3));
   faceGeo.setAttribute('uv', new THREE.BufferAttribute(uvArr, 2));
-  faceGeo.computeVertexNormals();
+  faceGeo.setAttribute('normal', new THREE.BufferAttribute(norArr, 3));
   const atlasTex = new THREE.CanvasTexture(atlas);
   atlasTex.colorSpace = THREE.SRGBColorSpace; atlasTex.anisotropy = 4;
-  const faceMeshNew = new THREE.Mesh(faceGeo, new THREE.MeshStandardMaterial({ map: atlasTex, roughness: 0.68 }));
+  // bumpMap from the same photo atlas: pore/wrinkle micro-detail as surface relief
+  const faceMeshNew = new THREE.Mesh(faceGeo, new THREE.MeshStandardMaterial({ map: atlasTex, roughness: 0.68, bumpMap: atlasTex, bumpScale: 0.35 }));
 
   // completion geometry (same proportions as the offline pipeline)
   const xs = Array.from({ length: N }, (_, i) => fused[i * 3]);
@@ -940,6 +1103,6 @@ function buildHead() {
   fitHeight(group);
   registerFaceMesh(faceMeshNew);
   applyParams();
-  status(`Built a new head from ${views.length} angle(s): ${views.map(v => SLOT_LABEL[v.slot]).join(', ')}. Drag to inspect; profiles sharpen the sides, tilts sharpen forehead and chin.`);
+  status(`Built a new head from ${texViews.length} angle(s) (${texViews.map(v => SLOT_LABEL[v.slot]).join(', ')}) + ${denseFrames.length} dense sweep frames, densified to ${dens.faces.length} triangles. Drag to inspect.`);
 }
 refreshSlotChips();

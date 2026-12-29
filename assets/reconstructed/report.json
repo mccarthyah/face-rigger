@@ -3,27 +3,31 @@
     {
       "image": "portrait_spiderman_cap.jpg",
       "yaw_ratio": 0.021,
+      "pitch_ratio": 0.194,
       "slot": "front",
       "is_reference": false,
-      "mean_weight": 0.524
+      "mean_weight": 0.541
     },
     {
       "image": "portrait_batman_comic_cap.jpg",
       "yaw_ratio": 0.036,
+      "pitch_ratio": 0.257,
       "slot": "front",
       "is_reference": false,
-      "mean_weight": 0.52
+      "mean_weight": 0.518
     },
     {
       "image": "portrait_front_alt.jpg",
       "yaw_ratio": 0.056,
+      "pitch_ratio": 0.266,
       "slot": "front",
       "is_reference": false,
-      "mean_weight": 0.52
+      "mean_weight": 0.515
     },
     {
       "image": "portrait_front.jpg",
       "yaw_ratio": 0.095,
+      "pitch_ratio": 0.282,
       "slot": "front",
       "is_reference": true,
       "mean_weight": 0.6
@@ -31,16 +35,18 @@
     {
       "image": "portrait_home.jpg",
       "yaw_ratio": 0.176,
+      "pitch_ratio": 0.206,
       "slot": "front",
       "is_reference": false,
-      "mean_weight": 0.524
+      "mean_weight": 0.537
     },
     {
       "image": "portrait_batman_black_cap.jpg",
       "yaw_ratio": 0.374,
+      "pitch_ratio": 0.377,
       "slot": "right45",
       "is_reference": false,
-      "mean_weight": 0.487
+      "mean_weight": 0.448
     }
   ],
   "slots_present": [
@@ -50,10 +56,13 @@
   "slots_missing": [
     "left45",
     "leftProfile",
-    "rightProfile"
+    "rightProfile",
+    "faceUp",
+    "faceDown"
   ],
   "landmarks": 478,
   "triangles": 918,
+  "subdivided_triangles": 14688,
   "depth_gain": 1.28,
-  "note": "Minimum viable capture is front + both 45-degree views; both profiles are recommended."
+  "note": "Minimum viable capture is front + both 45-degree views; both profiles recommended; face-up/face-down tilts ideal."
 }

@@ -27,7 +27,8 @@ Usage
 
 With no images it defaults to the portraits in assets/reference/.
 
-Outputs (in --out): face.obj / face.mtl / texture.png (face atlas),
+Outputs (in --out): face.obj (landmark mesh densified 16x: 2 subdivision
+levels, Loop-smoothed, ~14.7k face triangles) / face.mtl / texture.jpg (face atlas),
 hair_texture.png, topology.json (landmark triangles, reused by the web
 live-capture mode), report.json (per-view yaw + which angle slots are
 still missing).
@@ -184,6 +185,71 @@ def compute_normals(vertices, faces):
     lens = np.linalg.norm(normals, axis=1, keepdims=True)
     lens[lens == 0] = 1
     return normals / lens
+
+
+def densify_mesh(positions, tris, levels=2):
+    """Midpoint-subdivide the landmark mesh ~4**levels x, tracking sparse
+    barycentric weights over the original vertices (for UVs) and the parent
+    triangle of every sub-face. New vertices on interior edges / inside
+    triangles are smoothed toward their neighbour mean (Loop-style at
+    level 1); the original landmark positions never move.
+    Returns (positions Nx3, weights [dict], faces [(a, b, c, parent)])."""
+    verts = [p.copy() for p in positions]
+    weights = [{i: 1.0} for i in range(len(positions))]
+    faces = [(a, b, c, ti) for ti, (a, b, c) in enumerate(tris)]
+    edge_count = {}
+    for a, b, c in tris:
+        for x, y in ((a, b), (b, c), (c, a)):
+            k = (min(x, y), max(x, y))
+            edge_count[k] = edge_count.get(k, 0) + 1
+    interior_edges = {k for k, c in edge_count.items() if c >= 2}
+
+    def w_add(wa, wb):
+        out = {}
+        for i, w in wa.items():
+            out[i] = out.get(i, 0.0) + w * 0.5
+        for i, w in wb.items():
+            out[i] = out.get(i, 0.0) + w * 0.5
+        return out
+
+    for _ in range(levels):
+        edge_map = {}
+
+        def mid(a, b):
+            k = (min(a, b), max(a, b))
+            m = edge_map.get(k)
+            if m is None:
+                m = len(verts)
+                edge_map[k] = m
+                verts.append((verts[a] + verts[b]) / 2.0)
+                weights.append(w_add(weights[a], weights[b]))
+            return m
+
+        new_faces = []
+        for a, b, c, parent in faces:
+            ab, bc, ca = mid(a, b), mid(b, c), mid(c, a)
+            new_faces += [(a, ab, ca, parent), (ab, b, bc, parent),
+                          (ca, bc, c, parent), (ab, bc, ca, parent)]
+        faces = new_faces
+        adj = [set() for _ in verts]
+        for a, b, c, _p in faces:
+            adj[a].update((b, c)); adj[b].update((a, c)); adj[c].update((a, b))
+
+        def smoothable(i):
+            w = weights[i]
+            if len(w) >= 3:
+                return True
+            if len(w) == 2:
+                return tuple(sorted(w.keys())) in interior_edges
+            return False
+
+        for _it in range(2):
+            src = [v.copy() for v in verts]
+            for i in range(len(verts)):
+                if adj[i] and smoothable(i):
+                    mean = np.mean([src[j] for j in adj[i]], axis=0)
+                    verts[i] = src[i] + 0.5 * (mean - src[i])
+    return np.array(verts), weights, faces
 
 
 def ellipsoid(cx, cy, cz, rx, ry, rz, seg=28, rings=20, v_offset=0):
@@ -524,22 +590,31 @@ def reconstruct(image_paths, out_dir, reference_hint=None):
     atlas_path = os.path.join(out_dir, "texture.jpg")
     atlas.save(atlas_path, quality=88)
 
-    # ---- duplicate face vertices per triangle so each face samples one view cell
+    # ---- densify x16 (2 subdivision levels), then duplicate vertices per
+    # sub-face so each face samples one view cell (its parent triangle's);
+    # corner UVs are barycentric blends of the parent view's landmark UVs
+    sub_pos, sub_w, sub_faces = densify_mesh(fused, tris, levels=2)
+    sub_normals = compute_normals(sub_pos, [(a, b, c) for a, b, c, _p in sub_faces])
+    print(f"Densified mesh: {len(sub_pos)} verts, {len(sub_faces)} triangles (from {len(tris)})")
     face_positions, face_uvs_dup, face_lm = [], [], []
-    for _a, _b, _c in tris:
+    for _a, _b, _c, _parent in sub_faces:
         _votes = {}
-        for _k in (_a, _b, _c):
+        for _k in tris[_parent]:
             _votes[int(choice[_k])] = _votes.get(int(choice[_k]), 0.0) + float(best_w[_k])
         _vi = max(_votes, key=_votes.get)
         _view = views[_vi]
         _cx0 = (_vi % cols) * cell
         _cy0 = (_vi // cols) * cell
-        for _k in (_a, _b, _c):
-            face_positions.append(fused[_k])
-            face_uvs_dup.append(((_cx0 + _view["norm"][_k, 0] * (cell + 2 * gutter) - gutter) / atlas_size,
-                                 1.0 - (_cy0 + _view["norm"][_k, 1] * (cell + 2 * gutter) - gutter) / (rows * cell)))
-            face_lm.append(_k)
-    face_tris_dup = [(3 * i, 3 * i + 1, 3 * i + 2) for i in range(len(tris))]
+        for _sv in (_a, _b, _c):
+            face_positions.append(sub_pos[_sv])
+            _u = 0.0
+            _v = 0.0
+            for _li, _wt in sub_w[_sv].items():
+                _u += _wt * ((_cx0 + _view["norm"][_li, 0] * (cell + 2 * gutter) - gutter) / atlas_size)
+                _v += _wt * (1.0 - (_cy0 + _view["norm"][_li, 1] * (cell + 2 * gutter) - gutter) / (rows * cell))
+            face_uvs_dup.append((_u, _v))
+            face_lm.append(_sv)
+    face_tris_dup = [(3 * i, 3 * i + 1, 3 * i + 2) for i in range(len(sub_faces))]
 
     # ---- completion geometry: hair shell, ears, neck
     top_y = np.percentile(fused[:, 1], 1)
@@ -578,7 +653,7 @@ def reconstruct(image_paths, out_dir, reference_hint=None):
         seg=20, v_offset=vert_count)
 
     # ---- write OBJ
-    face_normals = compute_normals(fused, tris)
+    face_normals = sub_normals
     hair_normals = compute_normals(np.array(hair_verts), hair_faces)
     ear_normals = []
     for ev, ef in ear_parts:
@@ -652,6 +727,7 @@ def reconstruct(image_paths, out_dir, reference_hint=None):
         "slots_missing": [s for s in all_slots if s not in slots_present],
         "landmarks": len(fused),
         "triangles": len(tris),
+        "subdivided_triangles": len(sub_faces),
         "depth_gain": 1.28,
         "note": "Minimum viable capture is front + both 45-degree views; both profiles recommended; face-up/face-down tilts ideal.",
     }

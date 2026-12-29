@@ -114,7 +114,15 @@ light. It also has a **live camera mode**: webcam + MediaPipe FaceMesh
 tilt gauges, hands-free via auto-capture or sweep recording), then fuses the
 angles in JavaScript (affine alignment + depth transfer + Delaunay mesh +
 per-view texture atlas — the same algorithm as the Python tool) into a fresh
-head on the spot. Three.js/MediaPipe/d3-delaunay load from CDN, so it needs
+head on the spot. Sweep/auto-capture also store a dense frame every few
+degrees of head movement (up to 160); the build fuses **every** frame into
+the geometry (the texture atlas still uses the ≤7 slot captures), then
+densifies the landmark mesh 16× (2 subdivision levels, Loop-smoothed edge
+vertices, barycentric UVs, smooth normals, atlas bump map) — the offline
+pipeline applies the same densification to `face.obj` (918 → 14,688 face
+triangles). Passing many photos to the offline tool likewise fuses all of
+them, so a dense photo set (e.g. frames from a slow turntable video) needs
+no extra work. Three.js/MediaPipe/d3-delaunay load from CDN, so it needs
 internet once; serve over HTTP/HTTPS (`python3 tools/serve_web.py`, or the
 published Pages build).
 
