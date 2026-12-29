@@ -55,11 +55,23 @@
     <h2>Live camera build (Face ID-style)</h2>
     <p class="sub">Capture <b>5 angles</b> — front, both 45°, both profiles. Minimum 3 (front + both 45°).
       The back of the head is inferred (even Face ID never photographs it).
-      Current photo build covers: <b>front + right 45°</b> — profiles will sharpen the sides.</p>
+      Current photo build covers: <b>front + right 45°</b> — profiles will sharpen the sides.
+      No need to click anything mid-turn: enable <b>Auto-capture</b> or record a
+      <b>sweep</b> and just rotate your head slowly — each angle grabs itself.</p>
 
+    <p class="guide" id="guide">Start the camera, then turn your head slowly — every angle captures itself.</p>
     <div class="cambox">
       <video id="cam" playsinline muted></video>
       <p class="yaw" id="yawReadout">Camera off.</p>
+    </div>
+
+    <div class="gauge" id="gauge" aria-hidden="true">
+      <div class="gz" data-slot="leftProfile" style="left:0%;width:18%">L90</div>
+      <div class="gz" data-slot="left45" style="left:18%;width:23%">L45</div>
+      <div class="gz" data-slot="front" style="left:41%;width:18%">FRONT</div>
+      <div class="gz" data-slot="right45" style="left:59%;width:23%">R45</div>
+      <div class="gz" data-slot="rightProfile" style="left:82%;width:18%">R90</div>
+      <div class="gmarker" id="gmarker"></div>
     </div>
 
     <div class="slots" id="slots">
@@ -70,9 +82,11 @@
       <span class="slot" data-slot="leftProfile">Left profile</span>
     </div>
 
+    <label class="check"><input type="checkbox" id="tgl-auto"> Auto-capture angles (hands-free)</label>
     <div class="row">
       <button id="camStart" type="button">Start camera</button>
       <button id="capture" type="button" disabled>Capture angle</button>
+      <button id="sweepBtn" type="button">Record head sweep</button>
     </div>
     <div class="row">
       <button id="buildHead" type="button" disabled>Build head from captures</button>

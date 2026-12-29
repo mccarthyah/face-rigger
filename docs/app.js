@@ -299,11 +299,16 @@ const SLOT_LABEL = { front: 'Front', right45: 'Right 45°', left45: 'Left 45°',
 const captures = new Map(); // slot -> {canvas, pts:Float32Array, W, H, yaw}
 
 function slotForRatio(r) {
+  // user-perspective labels: raw ratio < 0 means the user turned to THEIR right
   const a = Math.abs(r);
   if (a < 0.13) return 'front';
-  if (a < 0.60) return r > 0 ? 'right45' : 'left45';
-  return r > 0 ? 'rightProfile' : 'leftProfile';
+  if (a < 0.60) return r < 0 ? 'right45' : 'left45';
+  return r < 0 ? 'rightProfile' : 'leftProfile';
 }
+const SLOT_CENTER = { front: 0, right45: -0.35, left45: 0.35, rightProfile: -0.85, leftProfile: 0.85 };
+const SLOT_TOL = { front: 0.10, right45: 0.16, left45: 0.16, rightProfile: 0.24, leftProfile: 0.24 };
+let autoCap = false, recording = false, recStart = 0, dwellSlot = null, dwellStart = 0;
+const lastAutoAt = {};
 function yawRatio(lm) {
   const eL = lm[468] || lm[33], eR = lm[473] || lm[263], nose = lm[1];
   const midX = (eL.x + eR.x) / 2;
@@ -316,8 +321,95 @@ function refreshSlotChips() {
     el.classList.toggle('done', captures.has(s));
     el.classList.toggle('next', !captures.has(s) && s === latestSlot);
   });
+  document.querySelectorAll('.gz').forEach(el => {
+    const s = el.dataset.slot;
+    el.classList.toggle('done', captures.has(s));
+    el.classList.toggle('next', !captures.has(s) && s === latestSlot);
+  });
   $('buildHead').disabled = captures.size === 0;
   $('clearCaps').disabled = captures.size === 0;
+  updateGuide();
+}
+function updateGuide() {
+  const g = $('guide'); if (!g) return;
+  const has = s => captures.has(s);
+  let txt;
+  if (!camStream) txt = 'Start the camera, then turn your head slowly — every angle captures itself.';
+  else if (!has('front')) txt = 'Look straight at the camera…';
+  else if (!has('rightProfile')) txt = 'Now turn slowly to your RIGHT — hold the 45° and the full profile.';
+  else if (!has('leftProfile')) txt = 'Now turn slowly to your LEFT — hold the 45° and the full profile.';
+  else if (!has('right45') || !has('left45')) txt = 'Almost there — drift back through the 45° angles.';
+  else txt = 'All 5 angles captured ✓ — hit “Build head”.';
+  g.textContent = txt;
+}
+function updateGauge() {
+  const m = $('gmarker'); if (!m) return;
+  if (!latestLM || latestYaw === null || latestYaw === undefined) { m.style.display = 'none'; return; }
+  m.style.display = 'block';
+  const r = Math.max(-1.1, Math.min(1.1, latestYaw));
+  m.style.left = ((1.1 - r) / 2.2 * 100) + '%';
+}
+function frameSharpness(canvas) {
+  const w = 96, h = 72;
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  const g = c.getContext('2d', { willReadFrequently: true });
+  g.drawImage(canvas, 0, 0, w, h);
+  const d = g.getImageData(0, 0, w, h).data;
+  let sum = 0;
+  for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
+    const i = (y * w + x) * 4;
+    sum += Math.abs(d[i + 4] - d[i]) + Math.abs(d[i + w * 4] - d[i]);
+  }
+  return sum / (w * h);
+}
+function snapshotCapture(slot) {
+  if (!latestLM || !video.videoWidth) return null;
+  const W = video.videoWidth, H = video.videoHeight;
+  const c = document.createElement('canvas'); c.width = W; c.height = H;
+  c.getContext('2d').drawImage(video, 0, 0);
+  const pts = new Float32Array(478 * 3);
+  for (let i = 0; i < 478 && i < latestLM.length; i++) {
+    pts[i * 3] = latestLM[i].x * W;
+    pts[i * 3 + 1] = latestLM[i].y * H;
+    pts[i * 3 + 2] = latestLM[i].z * W;
+  }
+  return { canvas: c, pts, W, H, yaw: latestYaw, slot, sharpness: frameSharpness(c) };
+}
+function stopSweep() {
+  recording = false;
+  $('sweepBtn').textContent = 'Record head sweep';
+  const have = [...captures.keys()].map(s => SLOT_LABEL[s]).join(', ') || 'none';
+  status(`Sweep stopped. Angles captured: ${have}.`);
+  updateGuide();
+}
+function maybeAutoCapture(now) {
+  if (recording && now - recStart > 15000) stopSweep();
+  if (!latestLM || !latestSlot) return;
+  if (!autoCap && !recording) return;
+  const slot = latestSlot, center = SLOT_CENTER[slot];
+  const closeness = Math.abs(latestYaw - center);
+  if (closeness > SLOT_TOL[slot]) { dwellSlot = null; return; }
+  if (dwellSlot !== slot) { dwellSlot = slot; dwellStart = now; return; }
+  if (now - dwellStart < 300) return;
+  if (lastAutoAt[slot] && now - lastAutoAt[slot] < 1200) return;
+  const prev = captures.get(slot);
+  if (prev && !recording) {
+    const prevClose = Math.abs(prev.yaw - center);
+    if (closeness > prevClose - 0.04) return; // already have a centered capture
+  }
+  const cap = snapshotCapture(slot);
+  if (!cap) return;
+  if (prev) {
+    const prevClose = Math.abs(prev.yaw - center);
+    const betterCenter = closeness < prevClose - 0.03;
+    const sharper = recording && closeness < prevClose + 0.06 && cap.sharpness > (prev.sharpness || 0) * 1.2;
+    if (!betterCenter && !sharper) return;
+  }
+  const isNew = !prev;
+  captures.set(slot, cap);
+  lastAutoAt[slot] = now;
+  refreshSlotChips();
+  if (isNew) status(`Auto-captured ${SLOT_LABEL[slot]} (${captures.size}/5 angles).`);
 }
 $('camStart').addEventListener('click', async () => {
   if (camStream) { // stop
@@ -326,7 +418,10 @@ $('camStart').addEventListener('click', async () => {
     $('camStart').textContent = 'Start camera';
     $('capture').disabled = true;
     $('yawReadout').textContent = 'Camera off.';
-    latestSlot = null; refreshSlotChips();
+    latestSlot = null;
+    if (recording) { recording = false; $('sweepBtn').textContent = 'Record head sweep'; }
+    updateGauge();
+    refreshSlotChips();
     return;
   }
   try {
@@ -351,6 +446,8 @@ $('camStart').addEventListener('click', async () => {
           $('yawReadout').textContent = 'No face in frame — look at the camera.';
           $('capture').disabled = true;
         }
+        updateGauge();
+        maybeAutoCapture(performance.now());
         refreshSlotChips();
       });
     }
@@ -370,21 +467,32 @@ $('camStart').addEventListener('click', async () => {
   }
 });
 $('capture').addEventListener('click', () => {
-  if (!latestLM || !latestSlot || !video.videoWidth) return;
-  const W = video.videoWidth, H = video.videoHeight;
-  const c = document.createElement('canvas');
-  c.width = W; c.height = H;
-  c.getContext('2d').drawImage(video, 0, 0);
-  const pts = new Float32Array(478 * 3);
-  for (let i = 0; i < 478 && i < latestLM.length; i++) {
-    pts[i * 3] = latestLM[i].x * W;
-    pts[i * 3 + 1] = latestLM[i].y * H;
-    pts[i * 3 + 2] = latestLM[i].z * W;
-  }
-  captures.set(latestSlot, { canvas: c, pts, W, H, yaw: latestYaw });
+  if (!latestLM || !latestSlot) return;
+  const cap = snapshotCapture(latestSlot);
+  if (!cap) return;
+  captures.set(latestSlot, cap);
   refreshSlotChips();
   const have = [...captures.keys()].map(s => SLOT_LABEL[s]).join(', ');
-  status(`Captured ${SLOT_LABEL[latestSlot]}. Angles so far: ${have}. ${captures.size >= 3 ? 'You can build now — profiles add accuracy.' : 'Capture at least front + both 45° views.'}`);
+  status(`Captured ${SLOT_LABEL[latestSlot]}. Angles so far: ${have}. ${captures.size >= 3 ? 'You can build now — profiles add accuracy.' : 'Capture at least front + both 45° views. (Tip: enable Auto-capture and just turn.)'}`);
+});
+$('tgl-auto').addEventListener('change', e => {
+  autoCap = e.target.checked;
+  if (autoCap && !camStream) status('Auto-capture on — start the camera and turn slowly; angles grab themselves.');
+  else if (autoCap) status('Auto-capture on — just turn your head slowly through each angle.');
+});
+$('sweepBtn').addEventListener('click', () => {
+  if (!camStream) { status('Start the camera first, then record a sweep.', true); return; }
+  if (recording) { stopSweep(); return; }
+  recording = true; recStart = performance.now();
+  $('sweepBtn').textContent = 'Stop sweep';
+  status('Sweep recording — turn your head slowly to your RIGHT (pause at the profile), back through front, then slowly LEFT. Auto-stops after 15 s.');
+});
+window.addEventListener('keydown', e => {
+  if (e.code === 'Space' && camStream && latestLM && latestSlot && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)) {
+    e.preventDefault();
+    const cap = snapshotCapture(latestSlot);
+    if (cap) { captures.set(latestSlot, cap); refreshSlotChips(); status(`Captured ${SLOT_LABEL[latestSlot]} (spacebar).`); }
+  }
 });
 $('clearCaps').addEventListener('click', () => { captures.clear(); refreshSlotChips(); status('Captures cleared.'); });
 
