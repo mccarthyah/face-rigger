@@ -104,6 +104,18 @@ and fakes yaw/pitch with a squash transform.
 > the Drive files, while the mirror preview covers interactive tuning in
 > the meantime. The GDScript parses clean with `gdparse` (gdtoolkit).
 
+## GitHub Pages
+
+The playable web build is published at
+<https://mccarthyah.github.io/face-rigger/> from the `docs/` folder on this
+branch (Pages source: branch + `/docs`). `docs/` is a copy of the browser
+mirror (`index.html`/`app.js`/`style.css`) — regenerate it after changing the
+mirror with `./tools/sync_pages.sh`, then commit and push; Pages rebuilds
+automatically.
+
+To publish the Godot web export instead once you've built it locally, copy
+`web_export/*` over `docs/` (keeping `docs/.nojekyll`), commit, and push.
+
 ## Project layout
 
 ```

@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Face Rigger — head simulation (browser mirror preview)</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main class="layout">
+  <section class="stage" id="stage">
+    <canvas id="view" width="720" height="720" aria-label="Face simulation"></canvas>
+    <p class="hint">Drag to orbit &nbsp;•&nbsp; wheel to zoom &nbsp;•&nbsp; sliders on the right reshape the face live</p>
+  </section>
+
+  <aside class="panel" id="panel">
+    <h1>Face Rigger</h1>
+    <p class="sub">Parametric head simulation — the same slider set as the Godot 4.8 project
+      (<code>scripts/main.gd</code>). This page is a lightweight browser mirror so you can
+      tune the likeness instantly; export the real build with <code>tools/export_web.sh</code>.</p>
+
+    <div class="row">
+      <select id="preset" aria-label="Preset">
+        <option value="0">Reference likeness</option>
+        <option value="1">Clean-shaven younger</option>
+        <option value="2">Full grey beard</option>
+        <option value="3">Batman cap look</option>
+        <option value="4">Spider-Man cap look</option>
+        <option value="5">Talking head</option>
+      </select>
+      <button id="applyPreset" type="button">Apply</button>
+    </div>
+
+    <label class="check"><input type="checkbox" id="tgl-idle" checked> Idle animation (sway / blink)</label>
+    <label class="check"><input type="checkbox" id="tgl-talk"> Talking animation</label>
+    <label class="check"><input type="checkbox" id="tgl-follow"> Follow cursor (eyes + head)</label>
+    <label class="check"><input type="checkbox" id="tgl-cap"> Surgical cap</label>
+    <label class="check"><input type="checkbox" id="tgl-glasses" checked> Glasses up on head</label>
+    <label class="check"><input type="checkbox" id="tgl-reference"> Show reference photo</label>
+
+    <label class="caprow">Cap style
+      <select id="capStyle" aria-label="Cap style">
+        <option value="0">Batman — black/yellow</option>
+        <option value="1">Batman — comic panels</option>
+        <option value="2">Spider-Man</option>
+        <option value="3">Pirate (light blue)</option>
+        <option value="4">Ghibli (light blue)</option>
+      </select>
+    </label>
+
+    <div id="sliders"></div>
+
+    <div class="row">
+      <button id="reset" type="button">Reset likeness</button>
+      <button id="save" type="button">Save sliders</button>
+      <button id="load" type="button">Load</button>
+    </div>
+
+    <p id="status" class="status" role="status"></p>
+
+    <figure id="refWrap" hidden>
+      <img src="assets/reference/portrait_front.jpg" alt="Reference portrait used for the likeness defaults" width="675" height="900">
+      <figcaption>Reference portrait (front, glasses up) — the defaults were read from portraits like this one.</figcaption>
+    </figure>
+
+    <p class="foot">Godot 4.8 • Web export goes to <code>web_export/index.html</code> (single-threaded preset, matches the Drive web templates).</p>
+  </aside>
+</main>
+<script src="app.js"></script>
+</body>
+</html>
