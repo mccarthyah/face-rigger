@@ -120,7 +120,11 @@ the geometry (the texture atlas still uses the ≤7 slot captures), then
 densifies the landmark mesh 16× (2 subdivision levels, Loop-smoothed edge
 vertices, barycentric UVs, smooth normals, atlas bump map) — the offline
 pipeline applies the same densification to `face.obj` (918 → 14,688 face
-triangles). Passing many photos to the offline tool likewise fuses all of
+triangles). Eye sockets are carved into the fused surface in both builders:
+the lid openings are cut into the mesh, the periocular surface is hollowed,
+and eyeball spheres (painted hazel irises, sized/positioned from the iris
+and eyelid landmarks, recessed behind the brow) sit in the sockets with the
+surviving annulus triangles forming the lid flap over the globe. Passing many photos to the offline tool likewise fuses all of
 them, so a dense photo set (e.g. frames from a slow turntable video) needs
 no extra work. Three.js/MediaPipe/d3-delaunay load from CDN, so it needs
 internet once; serve over HTTP/HTTPS (`python3 tools/serve_web.py`, or the

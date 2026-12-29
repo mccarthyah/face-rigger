@@ -252,6 +252,153 @@ def densify_mesh(positions, tris, levels=2):
     return np.array(verts), weights, faces
 
 
+EYE_DEFS = [
+    {"inner": 133, "outer": 33, "iris": 468, "iris_ring": [469, 470, 471, 472],
+     "lids": [33, 246, 161, 160, 159, 158, 157, 173, 133, 155, 154, 153, 145, 144, 163, 7]},
+    {"inner": 362, "outer": 263, "iris": 473, "iris_ring": [474, 475, 476, 477],
+     "lids": [362, 398, 384, 385, 386, 387, 388, 466, 263, 249, 390, 373, 374, 380, 381, 382]},
+]
+
+
+def carve_eye_sockets(fused):
+    """Carve a socket hollow into the periocular surface (fused coords:
+    x right, y down, z away) and return eyeball specs. Vertices inside
+    the lid opening are pushed behind the eyeball sphere; lid skin
+    outside it is clamped just in front of the globe."""
+    specs = []
+    for eye in EYE_DEFS:
+        CI, CO, IC = fused[eye["inner"]], fused[eye["outer"]], fused[eye["iris"]]
+        E = float(np.linalg.norm((CO - CI)[:2])) or 1e-6
+        ex2 = (CO[:2] - CI[:2]) / E
+        ey2 = np.array([-ex2[1], ex2[0]])
+        O = (CI[:2] + CO[:2]) / 2.0
+        R = 0.38 * E
+        lid_z = float(np.mean([fused[li][2] for li in eye["lids"]]))
+        center = np.array([IC[0], IC[1], lid_z - 0.10 * E + R])
+        iris_r = float(np.mean([np.linalg.norm((fused[ri] - IC)[:2]) for ri in eye["iris_ring"]]))
+        iris_frac = float(np.clip(iris_r / (2 * R), 0.16, 0.30))
+        DMAX = 0.10 * E
+        OA, OB = 0.52 * E, 0.16 * E        # lid-opening ellipse
+        SA, SB = 0.70 * E, 0.42 * E        # socket-hollow ellipse
+        for i in range(len(fused)):
+            dx = fused[i, 0] - O[0]
+            dy = fused[i, 1] - O[1]
+            u = dx * ex2[0] + dy * ex2[1]
+            v = dx * ey2[0] + dy * ey2[1]
+            rho_s2 = (u / SA) ** 2 + (v / SB) ** 2
+            if rho_s2 < 1.0:
+                fused[i, 2] += DMAX * np.sin(np.pi * np.sqrt(rho_s2))
+            rx = fused[i, 0] - center[0]
+            ry = fused[i, 1] - center[1]
+            r2 = rx * rx + ry * ry
+            if r2 < (0.98 * R) ** 2:
+                sz = center[2] - np.sqrt(max(R * R - r2, 0.0))
+                rho_o2 = (u / OA) ** 2 + (v / OB) ** 2
+                if rho_o2 < 0.92 * 0.92:
+                    fused[i, 2] = max(fused[i, 2], sz + 0.08 * R)   # inside opening: behind globe
+                else:
+                    fused[i, 2] = min(fused[i, 2], sz - 0.02 * E)   # lid skin: in front of globe
+        front = np.array([0.0, 0.0, -1.0])
+        ex3 = CO - CI
+        ex3 = ex3 / (np.linalg.norm(ex3) or 1.0)
+        ey3 = np.cross(front, ex3)
+        ey3 = ey3 / (np.linalg.norm(ey3) or 1.0)
+        ex3 = np.cross(ey3, front)
+        specs.append({"center": center, "R": R, "ex": ex3, "ey": ey3,
+                      "front": front, "iris_frac": iris_frac})
+    return specs
+
+
+def cut_eye_openings(fused, tris):
+    """Drop triangles whose centroid lies inside a lid-opening ellipse:
+    the eyeball shows through; annulus triangles near the lash line
+    survive as the lid flap overlapping the globe."""
+    openings = []
+    for eye in EYE_DEFS:
+        CI, CO = fused[eye["inner"]][:2], fused[eye["outer"]][:2]
+        E = float(np.linalg.norm(CO - CI)) or 1e-6
+        ex2 = (CO - CI) / E
+        openings.append(((CI + CO) / 2.0, ex2, np.array([-ex2[1], ex2[0]]), 0.52 * E, 0.16 * E))
+    kept = []
+    for t in tris:
+        c = np.mean([fused[k][:2] for k in t], axis=0)
+        inside = False
+        for O, ex2, ey2, OA, OB in openings:
+            d = c - O
+            u = d @ ex2
+            v = d @ ey2
+            if (u / OA) ** 2 + (v / OB) ** 2 < 0.95 * 0.95:
+                inside = True
+                break
+        if not inside:
+            kept.append(t)
+    return kept
+
+
+def eyeball_sphere(spec, rings=16, segs=22, phi_max=1.85):
+    """Eyeball cap around the front pole (fused coords) with planar front
+    UVs so the painted iris disc lands correctly. Returns verts, faces, uvs."""
+    center, R = spec["center"], spec["R"]
+    ex, ey, front = spec["ex"], spec["ey"], spec["front"]
+    verts, uvs = [], []
+    for r in range(rings + 1):
+        phi = phi_max * r / rings
+        for s in range(segs + 1):
+            th = 2 * np.pi * s / segs
+            d = np.array([np.sin(phi) * np.cos(th), np.sin(phi) * np.sin(th), np.cos(phi)])
+            verts.append(center + R * (d[0] * ex + d[1] * ey + d[2] * front))
+            uvs.append((0.5 + d[0] / 2.0, 0.5 + d[1] / 2.0))
+    faces = []
+    W = segs + 1
+    for r in range(rings):
+        for s in range(segs):
+            a = r * W + s
+            b, c, d = a + 1, a + W, a + W + 1
+            faces += [(a, c, b), (b, c, d)]
+    return np.array(verts), faces, np.array(uvs)
+
+
+def make_eyeball_texture(iris_frac, path):
+    """Painted eyeball: sclera with faint veins, hazel iris with radial
+    striations, limbal ring, pupil, highlight. Drawn supersampled."""
+    from PIL import Image, ImageDraw
+    S = 1024
+    img = Image.new("RGB", (S, S), (238, 231, 214))
+    d = ImageDraw.Draw(img, "RGBA")
+    cx = cy = S / 2.0
+    # gentle radial shading toward the rim
+    for rr in range(int(S * 0.5), int(S * 0.30), -6):
+        t = (rr / S - 0.30) / 0.20
+        col = (int(238 - 22 * (1 - t)), int(231 - 24 * (1 - t)), int(214 - 28 * (1 - t)), 255)
+        d.ellipse([cx - rr, cy - rr, cx + rr, cy + rr], outline=col, width=6)
+    rng = np.random.default_rng(777)
+    for _ in range(30):  # sclera veins near the rim
+        ang = rng.random() * 2 * np.pi
+        r0 = S * (0.37 + rng.random() * 0.10)
+        ln = S * (0.05 + rng.random() * 0.08)
+        x1, y1 = cx + np.cos(ang) * r0, cy + np.sin(ang) * r0
+        x2 = x1 + np.cos(ang + (rng.random() - 0.5)) * ln
+        y2 = y1 + np.sin(ang + (rng.random() - 0.5)) * ln
+        d.line([x1, y1, x2, y2], fill=(180, 90, 80, 70), width=3)
+    ir = iris_frac * S
+    for rr, col in [(ir, (84, 55, 26, 255)), (ir * 0.92, (109, 76, 38, 255)),
+                    (ir * 0.80, (138, 100, 54, 255)), (ir * 0.62, (160, 120, 66, 255))]:
+        d.ellipse([cx - rr, cy - rr, cx + rr, cy + rr], fill=col)
+    for _ in range(260):  # iris striations
+        ang = rng.random() * 2 * np.pi
+        r1 = ir * (0.34 + rng.random() * 0.08)
+        r2 = ir * (0.78 + rng.random() * 0.20)
+        col = (214, 178, 120, 90) if rng.random() > 0.5 else (46, 30, 12, 90)
+        d.line([cx + np.cos(ang) * r1, cy + np.sin(ang) * r1,
+                cx + np.cos(ang) * r2, cy + np.sin(ang) * r2], fill=col, width=2)
+    d.ellipse([cx - ir, cy - ir, cx + ir, cy + ir], outline=(30, 20, 10, 230),
+              width=max(3, int(ir * 0.05)))
+    d.ellipse([cx - ir * 0.34, cy - ir * 0.34, cx + ir * 0.34, cy + ir * 0.34], fill=(10, 8, 6, 255))
+    hx, hy, hr = cx - ir * 0.34, cy - ir * 0.38, ir * 0.13
+    d.ellipse([hx - hr, hy - hr, hx + hr, hy + hr], fill=(255, 255, 255, 150))
+    img.resize((256, 256), Image.LANCZOS).save(path)
+
+
 def ellipsoid(cx, cy, cz, rx, ry, rz, seg=28, rings=20, v_offset=0):
     verts, faces = [], []
     for i in range(rings + 1):
@@ -548,6 +695,10 @@ def reconstruct(image_paths, out_dir, reference_hint=None):
             fused[_topm, 2] = (1 - _wgt[_topm]) * fused[_topm, 2] + _wgt[_topm] * _prof[_topm]
             print("Forehead profile blend applied")
 
+    # eye sockets: carve the periocular bowl (eyeball spheres are added below)
+    eye_specs = carve_eye_sockets(fused)
+    print("Eye sockets carved; eyeball specs:", [(round(s["R"], 1), round(s["iris_frac"], 2)) for s in eye_specs])
+
     # drop triangles poking in front of the nose plane (spurious forehead spikes)
     _nose_z = fused[1][2]
     tris = [t for t in tris if all(fused[k][2] > _nose_z - 0.12 * face_w for k in t)]
@@ -562,6 +713,9 @@ def reconstruct(image_paths, out_dir, reference_hint=None):
     if _bad:
         tris = [t for t in tris if not any(k in _bad for k in t)]
         print(f"Spike-vertex filter: removed {len(_bad)} vertices, {len(tris)} triangles remain")
+    _pre = len(tris)
+    tris = cut_eye_openings(fused, tris)
+    print(f"Eye-opening cut: {_pre - len(tris)} triangles removed, {len(tris)} remain")
 
     # ---- texture atlas: one cell per view, vertex picks its best view
     n = len(views)
@@ -652,6 +806,15 @@ def reconstruct(image_paths, out_dir, reference_hint=None):
         neck_cx, neck_cz, face_w * 0.17, chin_y - face_w * 0.02, chin_y + face_w * 0.30,
         seg=20, v_offset=vert_count)
 
+    # eyeball spheres seated in the carved sockets
+    eyeball_parts = []
+    for _spec in eye_specs:
+        _ev, _ef, _euv = eyeball_sphere(_spec)
+        _en = (_ev - _spec["center"]) / _spec["R"]  # fused-space unit normals
+        eyeball_parts.append((_ev, _ef, _euv, _en))
+    _avg_frac = float(np.mean([s["iris_frac"] for s in eye_specs])) if eye_specs else 0.24
+    make_eyeball_texture(_avg_frac, os.path.join(out_dir, "eyeball_texture.png"))
+
     # ---- write OBJ
     face_normals = sub_normals
     hair_normals = compute_normals(np.array(hair_verts), hair_faces)
@@ -674,6 +837,9 @@ def reconstruct(image_paths, out_dir, reference_hint=None):
                 f.write(f"v {p3[0]:.5f} {-p3[1]:.5f} {-p3[2]:.5f}\n")
         for p3 in neck_verts:
             f.write(f"v {p3[0]:.5f} {-p3[1]:.5f} {-p3[2]:.5f}\n")
+        for _ev, _ef, _euv, _en in eyeball_parts:
+            for p3 in _ev:
+                f.write(f"v {p3[0]:.5f} {-p3[1]:.5f} {-p3[2]:.5f}\n")
         # normals: flip to OBJ space (x, -y, -z)
         def flip(n):
             return np.array([n[0], -n[1], -n[2]])
@@ -681,10 +847,15 @@ def reconstruct(image_paths, out_dir, reference_hint=None):
         for en in ear_normals:
             normals_all += [flip(n) for n in en]
         normals_all += [flip(n) for n in neck_normals]
+        for _ev, _ef, _euv, _en in eyeball_parts:
+            normals_all += [flip(n) for n in _en]
         for n in normals_all:
             f.write(f"vn {n[0]:.5f} {n[1]:.5f} {n[2]:.5f}\n")
         for u, v in face_uvs_dup:
             f.write(f"vt {u:.5f} {v:.5f}\n")
+        for _ev, _ef, _euv, _en in eyeball_parts:
+            for u, v in _euv:
+                f.write(f"vt {u:.5f} {v:.5f}\n")
         f.write("g face\nusemtl face\n")
         for a, b, c in face_tris_dup:
             f.write(f"f {a+1}/{a+1}/{a+1} {b+1}/{b+1}/{b+1} {c+1}/{c+1}/{c+1}\n")
@@ -701,6 +872,14 @@ def reconstruct(image_paths, out_dir, reference_hint=None):
         f.write("g neck\nusemtl skin\n")
         for a, b, c in neck_faces:
             f.write(f"f {a+1}//{a+1} {b+1}//{b+1} {c+1}//{c+1}\n")
+        _v_off = len(face_positions) + len(hair_verts) + sum(len(ev) for ev, _ in ear_parts) + len(neck_verts)
+        _vt_off = len(face_uvs_dup)
+        f.write("g eyeballs\nusemtl eyeball\n")
+        for _ev, _ef, _euv, _en in eyeball_parts:
+            for a, b, c in _ef:
+                f.write(f"f {_v_off+a+1}/{_vt_off+a+1}/{_v_off+a+1} {_v_off+b+1}/{_vt_off+b+1}/{_v_off+b+1} {_v_off+c+1}/{_vt_off+c+1}/{_v_off+c+1}\n")
+            _v_off += len(_ev)
+            _vt_off += len(_ev)
 
     # hair texture: salt-and-pepper streaks
     rng = np.random.default_rng(4101)
@@ -718,6 +897,7 @@ def reconstruct(image_paths, out_dir, reference_hint=None):
         f.write("newmtl hair\nKa 1 1 1\nKd 1 1 1\nKs 0.02 0.02 0.02\nNs 8\nmap_Kd hair_texture.png\n")
         f.write(f"newmtl skin\nKa {sr/255:.3f} {sg/255:.3f} {sb/255:.3f}\n"
                 f"Kd {sr/255:.3f} {sg/255:.3f} {sb/255:.3f}\nKs 0.04 0.04 0.04\nNs 14\n")
+        f.write("newmtl eyeball\nKa 1 1 1\nKd 1 1 1\nKs 0.35 0.35 0.35\nNs 60\nmap_Kd eyeball_texture.png\n")
 
     slots_present = sorted({v["slot"] for v in views})
     all_slots = ["front", "left45", "right45", "leftProfile", "rightProfile", "faceUp", "faceDown"]
@@ -728,6 +908,7 @@ def reconstruct(image_paths, out_dir, reference_hint=None):
         "landmarks": len(fused),
         "triangles": len(tris),
         "subdivided_triangles": len(sub_faces),
+        "eyeballs": len(eye_specs),
         "depth_gain": 1.28,
         "note": "Minimum viable capture is front + both 45-degree views; both profiles recommended; face-up/face-down tilts ideal.",
     }

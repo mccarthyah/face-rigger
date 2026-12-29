@@ -642,6 +642,11 @@ func _setup_photo_head() -> void:
 	if hair_tex != null:
 		hair_mat_p.albedo_texture = hair_tex
 	hair_mat_p.roughness = 0.92
+	var eye_tex = load("res://assets/reconstructed/eyeball_texture.png") as Texture2D
+	var eye_mat := StandardMaterial3D.new()
+	if eye_tex != null:
+		eye_mat.albedo_texture = eye_tex
+	eye_mat.roughness = 0.28
 	var gi := 0
 	for mi_v in meshes:
 		var mi = mi_v as MeshInstance3D
@@ -655,6 +660,8 @@ func _setup_photo_head() -> void:
 					m = face_mat
 				elif nm.contains("hair"):
 					m = hair_mat_p
+				elif nm.contains("eye"):
+					m = eye_mat
 				else:
 					m = skin_mat
 			else:

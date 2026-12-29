@@ -131,6 +131,7 @@ function hairCanvasTexture() {
 const skinMat = new THREE.MeshStandardMaterial({ color: 0xd9a988, roughness: 0.72 });
 const hairMatFile = new THREE.MeshStandardMaterial({ map: srgbTex('assets/reconstructed/hair_texture.png'), roughness: 0.92 });
 const faceMatFile = new THREE.MeshStandardMaterial({ map: srgbTex('assets/reconstructed/texture.jpg'), roughness: 0.68 });
+const eyeMatFile = new THREE.MeshStandardMaterial({ map: srgbTex('assets/reconstructed/eyeball_texture.png'), roughness: 0.28 });
 
 function fitHeight(obj) {
   const box = new THREE.Box3().setFromObject(obj);
@@ -246,7 +247,8 @@ new OBJLoader().load('assets/reconstructed/face.obj', obj => {
   obj.traverse(o => {
     if (!o.isMesh) return;
     const name = (o.name || '').toLowerCase();
-    if (name.includes('hair')) o.material = hairMatFile;
+    if (name.includes('eye')) o.material = eyeMatFile;
+    else if (name.includes('hair')) o.material = hairMatFile;
     else if (name.includes('face')) { o.material = faceMatFile; faceFound = true; }
     else o.material = skinMat;
     const n = o.geometry.getAttribute('position').count;
@@ -254,7 +256,7 @@ new OBJLoader().load('assets/reconstructed/face.obj', obj => {
     if (name.includes('face')) largest = o;
   });
   if (!faceFound && largest) { // single mesh with material groups (face, hair, ears, neck)
-    largest.material = [faceMatFile, hairMatFile, skinMat, skinMat];
+    largest.material = [faceMatFile, hairMatFile, skinMat, skinMat, eyeMatFile];
   }
   headGroup = obj;
   shapeGroup.add(obj);
@@ -702,6 +704,162 @@ function meshFromFused(geo, mat) {
   return new THREE.Mesh(g, mat);
 }
 
+/* ----- eye sockets: carve a bowl into the periocular surface and seat a
+   real eyeball sphere in it (fused space: x right, y down, z away) ----- */
+const EYE_DEFS = [
+  { inner: 133, outer: 33, iris: 468, irisRing: [469, 470, 471, 472], lids: [33, 246, 161, 160, 159, 158, 157, 173, 133, 155, 154, 153, 145, 144, 163, 7] },
+  { inner: 362, outer: 263, iris: 473, irisRing: [474, 475, 476, 477], lids: [362, 398, 384, 385, 386, 387, 388, 466, 263, 249, 390, 373, 374, 380, 381, 382] },
+];
+function carveEyeSockets(fused) {
+  const P = i => [fused[i * 3], fused[i * 3 + 1], fused[i * 3 + 2]];
+  const specs = [];
+  for (const eye of EYE_DEFS) {
+    const CI = P(eye.inner), CO = P(eye.outer), IC = P(eye.iris);
+    const E = Math.hypot(CO[0] - CI[0], CO[1] - CI[1]) || 1e-6;
+    const ex2 = [(CO[0] - CI[0]) / E, (CO[1] - CI[1]) / E];
+    const ey2 = [-ex2[1], ex2[0]];
+    const O = [(CI[0] + CO[0]) / 2, (CI[1] + CO[1]) / 2];
+    const R = 0.38 * E; // eyeball radius ~0.38x eye width (24mm vs 30mm)
+    let lidZ = 0; for (const li of eye.lids) lidZ += fused[li * 3 + 2]; lidZ /= eye.lids.length;
+    const center = [IC[0], IC[1], lidZ - 0.10 * E + R]; // front pole recessed behind the lid plane
+    let irisR = 0;
+    for (const ri of eye.irisRing) { const rp = P(ri); irisR += Math.hypot(rp[0] - IC[0], rp[1] - IC[1]); }
+    irisR /= eye.irisRing.length;
+    const irisFrac = Math.min(0.30, Math.max(0.16, irisR / (2 * R)));
+    const DMAX = 0.10 * E;
+    const OA = 0.52 * E, OB = 0.16 * E;       // lid-opening ellipse (hole cut uses this too)
+    const SA = 0.70 * E, SB = 0.42 * E;       // socket-hollow ellipse
+    for (let i = 0; i < 478; i++) {
+      const dx = fused[i * 3] - O[0], dy = fused[i * 3 + 1] - O[1];
+      const u = dx * ex2[0] + dy * ex2[1], v = dx * ey2[0] + dy * ey2[1];
+      const rhoS2 = (u / SA) ** 2 + (v / SB) ** 2;
+      if (rhoS2 < 1) fused[i * 3 + 2] += DMAX * Math.sin(Math.PI * Math.sqrt(rhoS2));
+      const rx = fused[i * 3] - center[0], ry = fused[i * 3 + 1] - center[1];
+      const r2 = rx * rx + ry * ry;
+      if (r2 < (0.98 * R) ** 2) {
+        const sz = center[2] - Math.sqrt(Math.max(R * R - r2, 0));
+        const rhoO2 = (u / OA) ** 2 + (v / OB) ** 2;
+        if (rhoO2 < 0.92 * 0.92) fused[i * 3 + 2] = Math.max(fused[i * 3 + 2], sz + 0.08 * R); // inside opening: behind globe
+        else fused[i * 3 + 2] = Math.min(fused[i * 3 + 2], sz - 0.02 * E); // lid skin: in front of globe
+      }
+    }
+    // orthonormal eye frame: ex across the eye, ey up, front toward camera (-z)
+    let ex3 = [CO[0] - CI[0], CO[1] - CI[1], CO[2] - CI[2]];
+    const el = Math.hypot(ex3[0], ex3[1], ex3[2]) || 1;
+    ex3 = ex3.map(x => x / el);
+    const front = [0, 0, -1];
+    let ey3 = [front[1] * ex3[2] - front[2] * ex3[1], front[2] * ex3[0] - front[0] * ex3[2], front[0] * ex3[1] - front[1] * ex3[0]];
+    const yl = Math.hypot(ey3[0], ey3[1], ey3[2]) || 1;
+    ey3 = ey3.map(x => x / yl);
+    ex3 = [ey3[1] * front[2] - ey3[2] * front[1], ey3[2] * front[0] - ey3[0] * front[2], ey3[0] * front[1] - ey3[1] * front[0]];
+    specs.push({ center, R, ex: ex3, ey: ey3, front, irisFrac });
+  }
+  return specs;
+}
+function cutEyeOpenings(fused, tris) {
+  // drop triangles whose centroid lies inside a lid-opening ellipse: the
+  // eyeball sphere shows through; annulus triangles near the lash line
+  // survive as the lid flap overlapping the globe
+  const P = i => [fused[i * 3], fused[i * 3 + 1]];
+  const openings = EYE_DEFS.map(eye => {
+    const CI = P(eye.inner), CO = P(eye.outer);
+    const E = Math.hypot(CO[0] - CI[0], CO[1] - CI[1]) || 1e-6;
+    const ex2 = [(CO[0] - CI[0]) / E, (CO[1] - CI[1]) / E];
+    return { O: [(CI[0] + CO[0]) / 2, (CI[1] + CO[1]) / 2], ex2, ey2: [-ex2[1], ex2[0]], OA: 0.52 * E, OB: 0.16 * E };
+  });
+  return tris.filter(t => {
+    const c = [0, 1, 2].reduce((acc, k) => { const p = P(t[k]); return [acc[0] + p[0] / 3, acc[1] + p[1] / 3]; }, [0, 0]);
+    for (const o of openings) {
+      const dx = c[0] - o.O[0], dy = c[1] - o.O[1];
+      const u = dx * o.ex2[0] + dy * o.ex2[1], v = dx * o.ey2[0] + dy * o.ey2[1];
+      if ((u / o.OA) ** 2 + (v / o.OB) ** 2 < 0.95 * 0.95) return false;
+    }
+    return true;
+  });
+}
+function eyeballGeo(spec) {
+  // sphere cap around the front (-z) pole, rings phi 0..106deg; planar UVs
+  // from the front so the painted iris disc lands correctly
+  const { center, R, ex, ey, front } = spec;
+  const rings = 14, segs = 22, phiMax = 1.85;
+  const verts = [], uvs = [], idx = [];
+  for (let r = 0; r <= rings; r++) {
+    const phi = phiMax * r / rings;
+    for (let s = 0; s <= segs; s++) {
+      const th = s / segs * Math.PI * 2;
+      const d = [Math.sin(phi) * Math.cos(th), Math.sin(phi) * Math.sin(th), Math.cos(phi)];
+      verts.push(
+        center[0] + R * (d[0] * ex[0] + d[1] * ey[0] + d[2] * front[0]),
+        center[1] + R * (d[0] * ex[1] + d[1] * ey[1] + d[2] * front[1]),
+        center[2] + R * (d[0] * ex[2] + d[1] * ey[2] + d[2] * front[2]));
+      uvs.push(0.5 + d[0] * R / (2 * R), 0.5 + d[1] * R / (2 * R));
+    }
+  }
+  const Wd = segs + 1;
+  for (let r = 0; r < rings; r++) for (let s = 0; s < segs; s++) {
+    const a = r * Wd + s, b = a + 1, c = a + Wd, d = c + 1;
+    idx.push(a, c, b, b, c, d);
+  }
+  return { verts, uvs, idx };
+}
+function eyeballMesh(spec) {
+  // like meshFromFused but with analytic radial normals (the pole vertex
+  // would otherwise get a zero normal from computeVertexNormals)
+  const g = eyeballGeo(spec);
+  const pos = new Float32Array(g.verts.length), nor = new Float32Array(g.verts.length);
+  for (let i = 0; i < g.verts.length; i += 3) {
+    pos[i] = g.verts[i]; pos[i + 1] = -g.verts[i + 1]; pos[i + 2] = -g.verts[i + 2];
+    nor[i] = (g.verts[i] - spec.center[0]) / spec.R;
+    nor[i + 1] = -(g.verts[i + 1] - spec.center[1]) / spec.R;
+    nor[i + 2] = -(g.verts[i + 2] - spec.center[2]) / spec.R;
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  geo.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(g.uvs), 2));
+  geo.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
+  geo.setIndex(g.idx);
+  return new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ map: eyeballCanvasTexture(spec.irisFrac), roughness: 0.28 }));
+}
+function eyeballCanvasTexture(irisFrac) {
+  const S = 256, c = document.createElement('canvas'); c.width = c.height = S;
+  const g = c.getContext('2d');
+  const grad = g.createRadialGradient(S / 2, S / 2, S * 0.1, S / 2, S / 2, S * 0.55);
+  grad.addColorStop(0, '#f3ecdc'); grad.addColorStop(0.8, '#eae1cc'); grad.addColorStop(1, '#d9cfb4');
+  g.fillStyle = grad; g.fillRect(0, 0, S, S);
+  let seed = 12345;
+  const rnd = () => { seed = (seed * 16807) % 2147483647; return seed / 2147483647; };
+  g.strokeStyle = 'rgba(180,90,80,0.25)'; g.lineWidth = 1;
+  for (let i = 0; i < 26; i++) {
+    const ang = rnd() * Math.PI * 2, r0 = S * (0.36 + rnd() * 0.10), len = S * (0.05 + rnd() * 0.08);
+    const x = S / 2 + Math.cos(ang) * r0, y = S / 2 + Math.sin(ang) * r0;
+    g.beginPath(); g.moveTo(x, y);
+    g.lineTo(x + Math.cos(ang + (rnd() - 0.5)) * len, y + Math.sin(ang + (rnd() - 0.5)) * len); g.stroke();
+  }
+  const ir = irisFrac * S;
+  const ig = g.createRadialGradient(S / 2, S / 2, ir * 0.15, S / 2, S / 2, ir);
+  ig.addColorStop(0, '#a97c46'); ig.addColorStop(0.55, '#7d5527'); ig.addColorStop(0.9, '#54371a'); ig.addColorStop(1, '#3c2712');
+  g.fillStyle = ig;
+  g.beginPath(); g.arc(S / 2, S / 2, ir, 0, Math.PI * 2); g.fill();
+  for (let i = 0; i < 220; i++) {
+    const ang = rnd() * Math.PI * 2, r1 = ir * (0.32 + rnd() * 0.1), r2v = ir * (0.75 + rnd() * 0.22);
+    g.strokeStyle = rnd() > 0.5 ? 'rgba(214,178,120,0.35)' : 'rgba(46,30,12,0.35)';
+    g.lineWidth = 1;
+    g.beginPath();
+    g.moveTo(S / 2 + Math.cos(ang) * r1, S / 2 + Math.sin(ang) * r1);
+    g.lineTo(S / 2 + Math.cos(ang + (rnd() - 0.5) * 0.06) * r2v, S / 2 + Math.sin(ang + (rnd() - 0.5) * 0.06) * r2v);
+    g.stroke();
+  }
+  g.strokeStyle = 'rgba(30,20,10,0.85)'; g.lineWidth = Math.max(2, ir * 0.06);
+  g.beginPath(); g.arc(S / 2, S / 2, ir - g.lineWidth / 2, 0, Math.PI * 2); g.stroke();
+  g.fillStyle = '#0a0806';
+  g.beginPath(); g.arc(S / 2, S / 2, ir * 0.34, 0, Math.PI * 2); g.fill();
+  g.fillStyle = 'rgba(255,255,255,0.55)';
+  g.beginPath(); g.arc(S / 2 - ir * 0.34, S / 2 - ir * 0.38, ir * 0.13, 0, Math.PI * 2); g.fill();
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 4;
+  return t;
+}
+
 /* ----- mesh densification: midpoint subdivision with sparse barycentric
    weights over the 478 landmarks (for UVs), interior smoothing, smooth normals ----- */
 function densifyMesh(pos478, trisIn, levels) {
@@ -1004,9 +1162,12 @@ function buildHead() {
       }
     }
   }
+  // eye sockets: carve the periocular bowl + collect eyeball specs
+  const eyeSpecs = carveEyeSockets(fused);
   // front-spike filter
   const noseZ = fused[5];
   tris = tris.filter(t => t.every(k => fused[k * 3 + 2] > noseZ - 0.12 * fw));
+  tris = cutEyeOpenings(fused, tris);
 
   // texture atlas (slot captures only; fall back to the most frontal frame)
   if (!texViews.length) texViews.push(views.reduce((a, b) => (Math.abs(b.yaw) + Math.abs((b.pitch ?? 0.25) - 0.25)) < (Math.abs(a.yaw) + Math.abs((a.pitch ?? 0.25) - 0.25)) ? b : a));
@@ -1092,6 +1253,7 @@ function buildHead() {
     group.add(meshFromFused(ellipsoidGeo(cx + sgn * fw * 0.015, cy, cz, fw * 0.045, fw * 0.095, fw * 0.055, 16, 12), skinMat));
   }
   group.add(meshFromFused(cylinderGeo(fused[152 * 3], fused[152 * 3 + 2] + fw * 0.06, fw * 0.17, chinY - fw * 0.02, chinY + fw * 0.30, 20), skinMat));
+  for (const spec of eyeSpecs) group.add(eyeballMesh(spec));
 
   // swap in
   if (headGroup) {

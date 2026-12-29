@@ -16,3 +16,9 @@ Ka 0.894 0.698 0.639
 Kd 0.894 0.698 0.639
 Ks 0.04 0.04 0.04
 Ns 14
+newmtl eyeball
+Ka 1 1 1
+Kd 1 1 1
+Ks 0.35 0.35 0.35
+Ns 60
+map_Kd eyeball_texture.png

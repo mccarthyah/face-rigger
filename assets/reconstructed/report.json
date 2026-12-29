@@ -61,8 +61,9 @@
     "faceDown"
   ],
   "landmarks": 478,
-  "triangles": 918,
-  "subdivided_triangles": 14688,
+  "triangles": 857,
+  "subdivided_triangles": 13712,
+  "eyeballs": 2,
   "depth_gain": 1.28,
   "note": "Minimum viable capture is front + both 45-degree views; both profiles recommended; face-up/face-down tilts ideal."
 }
