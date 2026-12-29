@@ -16,6 +16,8 @@ Angles needed
 * Recommended: 5 views — front, both 3/4 views, both profiles.
 * Ideal: + moderate face-up and face-down tilts (~25-30 degrees, still
   facing the camera) for the crown/forehead slope and under-chin — 7 total.
+* Optional: --scan scan.obj|cloud.ply — an iPhone LiDAR/TrueDepth/
+  photogrammetry head scan, aligned and fused as measured depth.
 The back of the head is never captured this way (same as a Face ID scan);
 it is inferred with the hair shell.
 
@@ -335,6 +337,261 @@ def cut_eye_openings(fused, tris):
     return kept
 
 
+# ------------------------------------------------------------------ scan import
+# Optional measured depth from an iPhone LiDAR / TrueDepth / photogrammetry
+# head scan (.obj mesh or .ply mesh/point cloud, e.g. exported from Polycam
+# or Scaniverse). The scan is aligned to the fused landmark mesh (multi-start
+# trimmed ICP), then each fused vertex is corrected along its normal toward
+# the scan surface — measured z replaces estimated z, while photo-derived
+# xy (and therefore texture alignment) is preserved.
+
+_PLY_TYPES = {
+    "char": ("b", 1), "uchar": ("B", 1), "short": ("h", 2), "ushort": ("H", 2),
+    "int": ("i", 4), "uint": ("I", 4), "float": ("f", 4), "double": ("d", 8),
+    "int8": ("b", 1), "uint8": ("B", 1), "int16": ("h", 2), "uint16": ("H", 2),
+    "int32": ("i", 4), "uint32": ("I", 4), "float32": ("f", 4), "float64": ("d", 8),
+}
+
+
+def _load_ply_points(path):
+    import struct
+    with open(path, "rb") as f:
+        raw = f.read()
+    mark = raw.index(b"end_header")
+    header = raw[:mark].decode("ascii", "ignore")
+    start = mark + len(b"end_header")
+    if raw[start:start + 2] == b"\r\n":
+        start += 2
+    elif raw[start:start + 1] in (b"\n", b"\r"):
+        start += 1
+    fmt = "ascii"
+    elements = []  # (name, count, [(kind, type1, type2, propname)])
+    cur = None
+    for line in header.splitlines():
+        t = line.split()
+        if not t:
+            continue
+        if t[0] == "format":
+            fmt = t[1]
+        elif t[0] == "element":
+            cur = (t[1], int(t[2]), [])
+            elements.append(cur)
+        elif t[0] == "property" and cur is not None:
+            if t[1] == "list":
+                cur[2].append(("list", t[2], t[3], t[4]))
+            else:
+                cur[2].append(("scalar", t[1], None, t[2]))
+    pts = []
+    if fmt == "ascii":
+        lines = raw[start:].decode("ascii", "ignore").splitlines()
+        li = 0
+        for name, count, props in elements:
+            if name == "vertex":
+                xi = [p[3] for p in props].index("x")
+                yi = [p[3] for p in props].index("y")
+                zi = [p[3] for p in props].index("z")
+                for _ in range(count):
+                    tok = lines[li].split()
+                    li += 1
+                    pts.append([float(tok[xi]), float(tok[yi]), float(tok[zi])])
+            else:
+                li += count
+    else:
+        en = "<" if fmt.startswith("binary_little") else ">"
+        off = start
+        for name, count, props in elements:
+            for _ in range(count):
+                rec = {}
+                for kind, t1, t2, pname in props:
+                    if kind == "list":
+                        (cfmt, csz) = _PLY_TYPES[t1]
+                        (cnt,) = struct.unpack_from(en + cfmt, raw, off)
+                        off += csz + cnt * _PLY_TYPES[t2][1]
+                    else:
+                        (cfmt, csz) = _PLY_TYPES[t1]
+                        (val,) = struct.unpack_from(en + cfmt, raw, off)
+                        off += csz
+                        rec[pname] = val
+                if name == "vertex":
+                    pts.append([rec["x"], rec["y"], rec["z"]])
+    return np.array(pts, dtype=np.float64)
+
+
+def load_scan_points(path):
+    """Geometry samples (Nx3) from a head scan file (.obj mesh vertices or
+    .ply mesh/point-cloud vertices), in the file's own frame/units."""
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".obj":
+        verts = []
+        with open(path) as f:
+            for line in f:
+                if line.startswith("v "):
+                    p = line.split()
+                    if len(p) >= 4:
+                        verts.append([float(p[1]), float(p[2]), float(p[3])])
+        pts = np.array(verts, dtype=np.float64)
+    elif ext == ".ply":
+        pts = _load_ply_points(path)
+    else:
+        raise ValueError(
+            f"Unsupported scan format '{ext}' — export the scan as OBJ mesh or PLY "
+            f"(mesh or point cloud) from your scanning app (USDZ needs conversion first).")
+    pts = pts[np.isfinite(pts).all(axis=1)] if len(pts) else pts
+    if len(pts) < 200:
+        raise ValueError(f"Scan {path} yielded only {len(pts)} points — expected a head scan mesh/point cloud.")
+    return pts
+
+
+def _umeyama(src, dst):
+    """Similarity transform (scale, R, t) mapping src onto dst (least squares)."""
+    ms = src.mean(axis=0)
+    md = dst.mean(axis=0)
+    Xs = src - ms
+    Xd = dst - md
+    C = (Xd.T @ Xs) / len(src)
+    U, _S, Vt = np.linalg.svd(C)
+    d = float(np.sign(np.linalg.det(U @ Vt))) or 1.0
+    R = U @ np.diag([1.0, 1.0, d]) @ Vt
+    denom = float(np.sum(Xs ** 2))
+    s = float(np.sum((Xs @ R.T) * Xd) / denom) if denom > 0 else 1.0
+    t = md - s * (R @ ms)
+    return s, R, t
+
+
+def _sim_apply(pts, s, R, t):
+    return s * (pts @ R.T) + t
+
+
+def _icp_refine(scan_work, fused, s, R, t, iters, trim_end=90.0):
+    from scipy.spatial import cKDTree
+    aligned = _sim_apply(scan_work, s, R, t)
+    for it in range(iters):
+        tree = cKDTree(aligned)
+        dists, idx = tree.query(fused, k=1)
+        pct = 60.0 + (trim_end - 60.0) * (it + 1) / max(iters, 1)
+        keep = dists <= np.percentile(dists, pct)
+        if keep.sum() < 30:
+            break
+        ds, dR, dt = _umeyama(aligned[idx[keep]], fused[keep])
+        t = ds * (dR @ t) + dt
+        R = dR @ R
+        s = ds * s
+        aligned = _sim_apply(scan_work, s, R, t)
+    dists, _ = cKDTree(aligned).query(fused, k=1)
+    return s, R, t, float(np.median(dists))
+
+
+def align_scan_to_fused(scan_pts, fused_pts):
+    """Align scan points into the fused frame (x right, y down, z away,
+    centred on the fused centroid) via multi-start trimmed ICP.
+    Returns (aligned_points_full, info)."""
+    from scipy.spatial import cKDTree
+    rng = np.random.default_rng(7)
+    fused = np.asarray(fused_pts, dtype=np.float64)
+    cf = fused.mean(axis=0)
+    fw = float(np.percentile(fused[:, 0], 98) - np.percentile(fused[:, 0], 2)) or 1.0
+    work = scan_pts if len(scan_pts) <= 40000 else scan_pts[rng.choice(len(scan_pts), 40000, replace=False)]
+    small = work if len(work) <= 6000 else work[rng.choice(len(work), 6000, replace=False)]
+    cs = work.mean(axis=0)
+    X = work - cs
+    cov = X.T @ X / len(X)
+    _ev, evecs = np.linalg.eigh(cov)  # ascending variance
+    v = [evecs[:, 2], evecs[:, 1], evecs[:, 0]]  # descending variance
+    candidates = []
+    for up_i in range(3):
+        for up_sgn in (1.0, -1.0):
+            down = -up_sgn * v[up_i]
+            others = [v[i] for i in range(3) if i != up_i]
+            for swap in (False, True):
+                r_base = others[1] if swap else others[0]
+                for rs in (1.0, -1.0):
+                    right0 = rs * r_base
+                    depth0 = np.cross(right0, down)
+                    for yaw_deg in range(0, 360, 45):
+                        th = np.deg2rad(yaw_deg)
+                        right = right0 * np.cos(th) + depth0 * np.sin(th)
+                        depth = np.cross(right, down)
+                        M = np.vstack([right, down, depth])
+                        proj = (small - cs) @ right
+                        width = float(np.percentile(proj, 98) - np.percentile(proj, 2))
+                        if width <= 0:
+                            continue
+                        s0 = fw / width
+                        t0 = cf - s0 * (M @ cs)
+                        aligned_small = _sim_apply(small, s0, M, t0)
+                        dists, _ = cKDTree(aligned_small).query(fused, k=1)
+                        candidates.append((float(np.median(dists)), s0, M, t0))
+    candidates.sort(key=lambda c: c[0])
+    best = None
+    for _score, s0, M, t0 in candidates[:6]:
+        s, R, t, med = _icp_refine(work, fused, s0, M, t0, iters=10)
+        if best is None or med < best[3]:
+            best = (s, R, t, med)
+    s, R, t, med = _icp_refine(work, fused, best[0], best[1], best[2], iters=30, trim_end=90.0)
+    aligned = _sim_apply(np.asarray(scan_pts, dtype=np.float64), s, R, t)
+    info = {"scale": float(s), "median_residual": float(med / fw),
+            "init_median_residual": float(candidates[0][0] / fw)}
+    return aligned, info
+
+
+def correct_fused_with_scan(fused, tris, scan_pts, face_w, rounds=3):
+    """Align the scan once (multi-start ICP), then iterate the normal
+    correction against that fixed aligned scan: repeated alignment would
+    let the similarity transform re-absorb the very depth detail we want
+    to measure. Converges the fused shape onto the measured surface up
+    to the one global similarity (which the fused frame defines)."""
+    fused = fused.copy()
+    scan_aligned, info = align_scan_to_fused(scan_pts, fused)
+    stats = {}
+    for _ in range(rounds):
+        fused, stats = apply_scan_correction(fused, tris, scan_aligned, face_w)
+    return fused, scan_aligned, info, stats
+
+
+def apply_scan_correction(fused, tris, scan_aligned, face_w):
+    """Move each fused vertex toward the scan surface (median offset of
+    nearby scan points along the vertex normal). Front-facing vertices
+    move along z only, preserving photo-derived xy exactly; steep
+    side surfaces move along the normal."""
+    from scipy.spatial import cKDTree
+    normals = compute_normals(fused, tris)
+    pts = scan_aligned
+    if len(pts) > 80000:
+        rng = np.random.default_rng(11)
+        pts = pts[rng.choice(len(pts), 80000, replace=False)]
+    tree = cKDTree(pts)
+    dists, idx = tree.query(fused, k=8)
+    out = fused.copy()
+    offsets = []
+    corrected = 0
+    for i in range(len(fused)):
+        n = normals[i]
+        ln = float(np.linalg.norm(n))
+        if ln < 1e-9:
+            continue
+        n = n / ln
+        m = dists[i] < 0.20 * face_w
+        if m.sum() < 3:
+            continue
+        offs = (pts[idx[i][m]] - fused[i]) @ n
+        med = float(np.median(offs))
+        if abs(med) < 0.12 * face_w:
+            if abs(n[2]) > 0.5:
+                # front-facing: move along z only (photo xy stays exact)
+                dz = 0.9 * med / n[2]
+                if abs(dz) < 0.12 * face_w:
+                    out[i] = fused[i] + np.array([0.0, 0.0, dz])
+                else:
+                    out[i] = fused[i] + n * med * 0.9
+            else:
+                out[i] = fused[i] + n * med * 0.9
+            corrected += 1
+            offsets.append(abs(med))
+    stats = {"corrected_vertices": int(corrected),
+             "median_abs_offset": float(np.median(offsets) / face_w) if offsets else 0.0}
+    return out, stats
+
+
 def eyeball_sphere(spec, rings=16, segs=22, phi_max=1.85):
     """Eyeball cap around the front pole (fused coords) with planar front
     UVs so the painted iris disc lands correctly. Returns verts, faces, uvs."""
@@ -470,8 +727,12 @@ def detect_views(image_paths):
     return views
 
 
-def reconstruct(image_paths, out_dir, reference_hint=None):
+def reconstruct(image_paths, out_dir, reference_hint=None, scan_path=None):
     os.makedirs(out_dir, exist_ok=True)
+    scan_pts = None
+    if scan_path:
+        scan_pts = load_scan_points(scan_path)
+        print(f"Scan loaded: {len(scan_pts)} points from {os.path.basename(scan_path)}")
     print(f"Detecting faces in {len(image_paths)} image(s)…")
     views = detect_views(image_paths)
     if not views:
@@ -653,18 +914,32 @@ def reconstruct(image_paths, out_dir, reference_hint=None):
             if _adj[_i]:
                 _new[_i] = fused[_i] + 0.30 * (np.mean([fused[_j] for _j in _adj[_i]], axis=0) - fused[_i])
         fused = _new
+    # optional measured-depth correction from an iPhone LiDAR/TrueDepth/
+    # photogrammetry scan: align scan -> fused frame, pull each vertex
+    # along its normal to the measured surface (xy/texture unchanged)
+    scan_aligned = None
+    scan_report = None
+    if scan_pts is not None:
+        print(f"Aligning scan ({len(scan_pts)} points) to fused landmarks…")
+        fused, scan_aligned, _ainfo, _cstats = correct_fused_with_scan(fused, tris, scan_pts, face_w, rounds=3)
+        scan_report = {"file": os.path.basename(scan_path), "points": int(len(scan_pts)),
+                       **_ainfo, **_cstats}
+        print(f"Scan: median alignment residual {_ainfo['median_residual']:.3f} face-widths; "
+              f"{_cstats['corrected_vertices']} vertices depth-corrected "
+              f"(median |offset| {_cstats['median_abs_offset']:.3f} face-widths)")
+
     # depth shaping: mid-face depth is compressed (monocular z + smoothing
     # erosion); amplify around the eye plane and push the nose out.
     _eye_z = float(np.mean([fused[i][2] for i in (33, 263, 468, 473)]))
     _eye_y = float(np.mean([fused[i][1] for i in (33, 263, 468, 473)]))
-    _dgain = 1.28
+    _dgain = 1.08 if scan_aligned is not None else 1.28  # measured depth needs far less amplification
     # taper the gain toward the hairline: top verts sit in front of the eye
     # plane in MediaPipe z and must not be pushed into a visor shelf
     _taper = np.clip((fused[:, 1] - (_eye_y - 0.38 * face_w)) / (0.38 * face_w), 0.0, 1.0)
     _g = 1.0 + (_dgain - 1.0) * (0.25 + 0.75 * _taper)
     fused[:, 2] = _eye_z + (fused[:, 2] - _eye_z) * _g
     _nd = np.linalg.norm(fused[:, :2] - fused[1, :2], axis=1)
-    fused[:, 2] -= np.exp(-((_nd / (0.14 * face_w)) ** 2)) * 0.050 * face_w
+    fused[:, 2] -= np.exp(-((_nd / (0.14 * face_w)) ** 2)) * (0.015 if scan_aligned is not None else 0.050) * face_w
     print(f"Depth shaping: gain {_dgain} (tapered at hairline) around eye plane + nose push")
 
     # forehead profile blend: top-band z is noisy (and the hairline sits in
@@ -780,8 +1055,18 @@ def reconstruct(image_paths, out_dir, reference_hint=None):
     # surface everywhere below the hairline (nose depth is the anchor).
     _face_h = chin_y - top_y
     hair_r = np.array([(x_hi - x_lo) / 2 * 1.04, _face_h * 0.54, face_w * 0.36])
+    if scan_aligned is not None:
+        _head = scan_aligned[scan_aligned[:, 1] < chin_y + 0.05 * face_w]
+        if len(_head) > 200:
+            _xlo, _xhi = np.percentile(_head[:, 0], [1, 99])
+            _zlo, _zhi = np.percentile(_head[:, 2], [1, 99])
+            hair_r[0] = max(hair_r[0], (_xhi - _xlo) / 2 * 1.01)
+            hair_r[2] = max(hair_r[2], (_zhi - _zlo) / 2 * 0.98)
+            print("Hair shell fitted to scan bounds")
     hair_c = np.array([(x_lo + x_hi) / 2, top_y - face_w * 0.14 + hair_r[1],
                        z_front + face_w * 0.30 + hair_r[2]])
+    if scan_aligned is not None and len(_head) > 200:
+        hair_c[2] = (_zlo + _zhi) / 2 + face_w * 0.02
     hair_verts, hair_faces = ellipsoid(*hair_c, *hair_r)
 
     def skin_sample(lm_index):
@@ -909,7 +1194,8 @@ def reconstruct(image_paths, out_dir, reference_hint=None):
         "triangles": len(tris),
         "subdivided_triangles": len(sub_faces),
         "eyeballs": len(eye_specs),
-        "depth_gain": 1.28,
+        "scan": scan_report,
+        "depth_gain": _dgain,
         "note": "Minimum viable capture is front + both 45-degree views; both profiles recommended; face-up/face-down tilts ideal.",
     }
     with open(os.path.join(out_dir, "report.json"), "w") as f:
@@ -932,6 +1218,7 @@ def main():
     ap.add_argument("--input-dir", help="Folder of angle photos (alternative to positional images)")
     ap.add_argument("--out", default=None, help="Output folder (default: <repo>/assets/reconstructed)")
     ap.add_argument("--reference", default=None, help="Substring of the filename to force as the reference (most frontal) view")
+    ap.add_argument("--scan", default=None, help="Optional iPhone LiDAR/TrueDepth/photogrammetry head scan (.obj mesh or .ply mesh/point cloud): aligned to the landmark mesh and used to correct vertex depth from measured data")
     args = ap.parse_args()
 
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -944,7 +1231,7 @@ def main():
     if not images:
         print("ERROR: no images given and none found in assets/reference/", file=sys.stderr)
         return 1
-    return reconstruct(images, out, reference_hint=args.reference)
+    return reconstruct(images, out, reference_hint=args.reference, scan_path=args.scan)
 
 
 if __name__ == "__main__":

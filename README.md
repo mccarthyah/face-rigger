@@ -150,12 +150,23 @@ Outputs `face.obj`/`face.mtl`/`texture.jpg`/`hair_texture.png`/
 else — Godot and the web viewer pick the files up automatically). The report
 lists which angle slots your photo set covers.
 
-## iPhone LiDAR / TrueDepth scans (optional, not yet integrated)
+## iPhone LiDAR / TrueDepth scans (optional, importer built)
 
-**Current status: not used.** Everything so far is RGB photos + MediaPipe
-landmarks; depth is estimated (MediaPipe pseudo-z, measured multi-view
-fusion, and shaping/carving passes). No scan files (`.usdz`/`.ply`/LiDAR
-exports) exist in the repo or Drive yet.
+**Current status: importer ready, awaiting a scan file from the user.**
+Everything by default is RGB photos + MediaPipe landmarks; depth is
+estimated (MediaPipe pseudo-z, measured multi-view fusion, and
+shaping/carving passes), and running without `--scan` is unchanged.
+Given a scan, `tools/reconstruct_from_photos.py --scan scan.obj` (or
+`.ply`) loads its geometry, aligns it to the fused landmark mesh
+(multi-start similarity + trimmed ICP), and pulls each fused vertex
+onto the measured surface — front-facing vertices move along z only,
+so photo-derived xy (and the texture) stay exact — before re-running
+the normal eye/hair passes. When a scan is present the synthetic
+depth-amplification also backs off (gain 1.28 → 1.08, nose push
+0.050 → 0.015 face-widths) and the hair shell is fitted to the scan's
+bounds. Alignment and correction are covered by a synthetic test
+(rotated/scaled/offset scan recovered to <0.7% of face width); the
+first real scan still needs verifying end-to-end.
 
 **Able to use, yes — with caveats about which sensor:**
 
@@ -182,7 +193,7 @@ exports) exist in the repo or Drive yet.
   reference portraits) strip it. Re-exporting originals would give a
   frontal depth map for free.
 
-**Planned integration (hybrid, preferred over wholesale replacement):**
+**Integration (hybrid):**
 take a scan mesh, align it to the fused landmark mesh (similarity +
 trimmed ICP, seeded by face width/centroid), then sample the scan surface
 along each landmark's normal to *correct the fused xyz* before smoothing,
@@ -190,8 +201,8 @@ socket carving and densification. This keeps the current topology, morph
 sliders, eyeballs and texture atlas, while replacing estimated depth with
 measured depth — and gains ears/back-of-head coverage the landmark mesh
 can't see. To start: export one textured OBJ/PLY head scan (helper-scanned)
-and drop it in Drive/the repo; the importer will be built against that
-real file.
+and drop it in Drive/the repo — the importer then runs against that
+real file and the canonical assets are regenerated with measured depth.
 
 ## GitHub Pages
 
