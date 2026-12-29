@@ -131,7 +131,7 @@ function hairCanvasTexture() {
 const skinMat = new THREE.MeshStandardMaterial({ color: 0xd9a988, roughness: 0.72 });
 const hairMatFile = new THREE.MeshStandardMaterial({ map: srgbTex('assets/reconstructed/hair_texture.png'), roughness: 0.92 });
 const faceMatFile = new THREE.MeshStandardMaterial({ map: srgbTex('assets/reconstructed/texture.jpg'), roughness: 0.68 });
-const eyeMatFile = new THREE.MeshStandardMaterial({ map: srgbTex('assets/reconstructed/eyeball_texture.png'), roughness: 0.28 });
+const eyeMatFile = new THREE.MeshStandardMaterial({ map: srgbTex('assets/reconstructed/eyeball_texture.png'), roughness: 0.5 });
 
 function fitHeight(obj) {
   const box = new THREE.Box3().setFromObject(obj);
@@ -719,15 +719,16 @@ function carveEyeSockets(fused) {
     const ex2 = [(CO[0] - CI[0]) / E, (CO[1] - CI[1]) / E];
     const ey2 = [-ex2[1], ex2[0]];
     const O = [(CI[0] + CO[0]) / 2, (CI[1] + CO[1]) / 2];
-    const R = 0.38 * E; // eyeball radius ~0.38x eye width (24mm vs 30mm)
+    const R = 0.35 * E; // eyeball radius ~0.35x eye width, seated deep so lids cover the dome
     let lidZ = 0; for (const li of eye.lids) lidZ += fused[li * 3 + 2]; lidZ /= eye.lids.length;
-    const center = [IC[0], IC[1], lidZ - 0.10 * E + R]; // front pole recessed behind the lid plane
+    const center = [IC[0], IC[1], lidZ - 0.03 * E + R]; // front pole ~flush with lid plane (was 0.10E proud: bulging marble)
     let irisR = 0;
     for (const ri of eye.irisRing) { const rp = P(ri); irisR += Math.hypot(rp[0] - IC[0], rp[1] - IC[1]); }
     irisR /= eye.irisRing.length;
     const irisFrac = Math.min(0.30, Math.max(0.16, irisR / (2 * R)));
     const DMAX = 0.10 * E;
-    const OA = 0.52 * E, OB = 0.16 * E;       // lid-opening ellipse (hole cut uses this too)
+    const OA = 0.47 * E, OB = 0.13 * E;       // lid-opening ellipse (hole cut uses this too)
+    const Oc = [O[0], O[1] + 0.06 * E];        // opening shifted toward cheek (+y down): upper lid overlaps iris top
     const SA = 0.70 * E, SB = 0.42 * E;       // socket-hollow ellipse
     for (let i = 0; i < 478; i++) {
       const dx = fused[i * 3] - O[0], dy = fused[i * 3 + 1] - O[1];
@@ -738,7 +739,9 @@ function carveEyeSockets(fused) {
       const r2 = rx * rx + ry * ry;
       if (r2 < (0.98 * R) ** 2) {
         const sz = center[2] - Math.sqrt(Math.max(R * R - r2, 0));
-        const rhoO2 = (u / OA) ** 2 + (v / OB) ** 2;
+        const dxo = fused[i * 3] - Oc[0], dyo = fused[i * 3 + 1] - Oc[1];
+        const uo = dxo * ex2[0] + dyo * ex2[1], vo = dxo * ey2[0] + dyo * ey2[1];
+        const rhoO2 = (uo / OA) ** 2 + (vo / OB) ** 2;
         if (rhoO2 < 0.92 * 0.92) fused[i * 3 + 2] = Math.max(fused[i * 3 + 2], sz + 0.08 * R); // inside opening: behind globe
         else fused[i * 3 + 2] = Math.min(fused[i * 3 + 2], sz - 0.02 * E); // lid skin: in front of globe
       }
@@ -765,14 +768,14 @@ function cutEyeOpenings(fused, tris) {
     const CI = P(eye.inner), CO = P(eye.outer);
     const E = Math.hypot(CO[0] - CI[0], CO[1] - CI[1]) || 1e-6;
     const ex2 = [(CO[0] - CI[0]) / E, (CO[1] - CI[1]) / E];
-    return { O: [(CI[0] + CO[0]) / 2, (CI[1] + CO[1]) / 2], ex2, ey2: [-ex2[1], ex2[0]], OA: 0.52 * E, OB: 0.16 * E };
+    return { O: [(CI[0] + CO[0]) / 2, (CI[1] + CO[1]) / 2 + 0.06 * E], ex2, ey2: [-ex2[1], ex2[0]], OA: 0.47 * E, OB: 0.13 * E };
   });
   return tris.filter(t => {
     const c = [0, 1, 2].reduce((acc, k) => { const p = P(t[k]); return [acc[0] + p[0] / 3, acc[1] + p[1] / 3]; }, [0, 0]);
     for (const o of openings) {
       const dx = c[0] - o.O[0], dy = c[1] - o.O[1];
       const u = dx * o.ex2[0] + dy * o.ex2[1], v = dx * o.ey2[0] + dy * o.ey2[1];
-      if ((u / o.OA) ** 2 + (v / o.OB) ** 2 < 0.95 * 0.95) return false;
+      if ((u / o.OA) ** 2 + (v / o.OB) ** 2 < 0.90 * 0.90) return false; // <0.95: coarse base tris dilate the hole
     }
     return true;
   });
@@ -818,43 +821,48 @@ function eyeballMesh(spec) {
   geo.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(g.uvs), 2));
   geo.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
   geo.setIndex(g.idx);
-  return new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ map: eyeballCanvasTexture(spec.irisFrac), roughness: 0.28 }));
+  return new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ map: eyeballCanvasTexture(spec.irisFrac), roughness: 0.5 }));
 }
 function eyeballCanvasTexture(irisFrac) {
   const S = 256, c = document.createElement('canvas'); c.width = c.height = S;
   const g = c.getContext('2d');
   const grad = g.createRadialGradient(S / 2, S / 2, S * 0.1, S / 2, S / 2, S * 0.55);
-  grad.addColorStop(0, '#f3ecdc'); grad.addColorStop(0.8, '#eae1cc'); grad.addColorStop(1, '#d9cfb4');
+  grad.addColorStop(0, '#ece1ca'); grad.addColorStop(0.8, '#e2d5b8'); grad.addColorStop(1, '#c9b995');
   g.fillStyle = grad; g.fillRect(0, 0, S, S);
   let seed = 12345;
   const rnd = () => { seed = (seed * 16807) % 2147483647; return seed / 2147483647; };
-  g.strokeStyle = 'rgba(180,90,80,0.25)'; g.lineWidth = 1;
+  g.strokeStyle = 'rgba(180,90,80,0.18)'; g.lineWidth = 1;
   for (let i = 0; i < 26; i++) {
     const ang = rnd() * Math.PI * 2, r0 = S * (0.36 + rnd() * 0.10), len = S * (0.05 + rnd() * 0.08);
     const x = S / 2 + Math.cos(ang) * r0, y = S / 2 + Math.sin(ang) * r0;
     g.beginPath(); g.moveTo(x, y);
     g.lineTo(x + Math.cos(ang + (rnd() - 0.5)) * len, y + Math.sin(ang + (rnd() - 0.5)) * len); g.stroke();
   }
-  const ir = irisFrac * S;
+  // inner-corner pink tint (texture -x is the inner side for both eyes)
+  const pg = g.createRadialGradient(S * 0.10, S / 2, 2, S * 0.10, S / 2, S * 0.16);
+  pg.addColorStop(0, 'rgba(196,130,110,0.35)'); pg.addColorStop(1, 'rgba(196,130,110,0)');
+  g.fillStyle = pg; g.fillRect(0, S * 0.3, S * 0.3, S * 0.4);
+  const ir = irisFrac * S * 0.92;
   const ig = g.createRadialGradient(S / 2, S / 2, ir * 0.15, S / 2, S / 2, ir);
-  ig.addColorStop(0, '#a97c46'); ig.addColorStop(0.55, '#7d5527'); ig.addColorStop(0.9, '#54371a'); ig.addColorStop(1, '#3c2712');
+  ig.addColorStop(0, '#8f6636'); ig.addColorStop(0.55, '#6b471f'); ig.addColorStop(0.9, '#463014'); ig.addColorStop(1, '#33230f');
   g.fillStyle = ig;
   g.beginPath(); g.arc(S / 2, S / 2, ir, 0, Math.PI * 2); g.fill();
   for (let i = 0; i < 220; i++) {
     const ang = rnd() * Math.PI * 2, r1 = ir * (0.32 + rnd() * 0.1), r2v = ir * (0.75 + rnd() * 0.22);
-    g.strokeStyle = rnd() > 0.5 ? 'rgba(214,178,120,0.35)' : 'rgba(46,30,12,0.35)';
+    g.strokeStyle = rnd() > 0.5 ? 'rgba(196,158,102,0.28)' : 'rgba(40,26,12,0.30)';
     g.lineWidth = 1;
     g.beginPath();
     g.moveTo(S / 2 + Math.cos(ang) * r1, S / 2 + Math.sin(ang) * r1);
     g.lineTo(S / 2 + Math.cos(ang + (rnd() - 0.5) * 0.06) * r2v, S / 2 + Math.sin(ang + (rnd() - 0.5) * 0.06) * r2v);
     g.stroke();
   }
-  g.strokeStyle = 'rgba(30,20,10,0.85)'; g.lineWidth = Math.max(2, ir * 0.06);
+  g.strokeStyle = 'rgba(26,17,8,0.8)'; g.lineWidth = Math.max(2, ir * 0.045);
   g.beginPath(); g.arc(S / 2, S / 2, ir - g.lineWidth / 2, 0, Math.PI * 2); g.stroke();
+  g.fillStyle = 'rgba(30,20,10,0.6)'; // soft pupil fringe
+  g.beginPath(); g.arc(S / 2, S / 2, ir * 0.30, 0, Math.PI * 2); g.fill();
   g.fillStyle = '#0a0806';
-  g.beginPath(); g.arc(S / 2, S / 2, ir * 0.34, 0, Math.PI * 2); g.fill();
-  g.fillStyle = 'rgba(255,255,255,0.55)';
-  g.beginPath(); g.arc(S / 2 - ir * 0.34, S / 2 - ir * 0.38, ir * 0.13, 0, Math.PI * 2); g.fill();
+  g.beginPath(); g.arc(S / 2, S / 2, ir * 0.26, 0, Math.PI * 2); g.fill();
+  // no painted highlight: material specular provides it
   const t = new THREE.CanvasTexture(c);
   t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 4;
   return t;

@@ -274,13 +274,15 @@ def carve_eye_sockets(fused):
         ex2 = (CO[:2] - CI[:2]) / E
         ey2 = np.array([-ex2[1], ex2[0]])
         O = (CI[:2] + CO[:2]) / 2.0
-        R = 0.38 * E
+        R = 0.35 * E
         lid_z = float(np.mean([fused[li][2] for li in eye["lids"]]))
-        center = np.array([IC[0], IC[1], lid_z - 0.10 * E + R])
+        center = np.array([IC[0], IC[1], lid_z - 0.03 * E + R])  # pole ~flush with lid plane (was 0.10E proud: bulging marble)
         iris_r = float(np.mean([np.linalg.norm((fused[ri] - IC)[:2]) for ri in eye["iris_ring"]]))
         iris_frac = float(np.clip(iris_r / (2 * R), 0.16, 0.30))
         DMAX = 0.10 * E
-        OA, OB = 0.52 * E, 0.16 * E        # lid-opening ellipse
+        OA, OB = 0.47 * E, 0.13 * E        # lid-opening ellipse
+        Oc = O + np.array([0.0, 0.06 * E])  # opening shifted toward cheek (+y down):
+                                            # upper lid skin overlaps top of iris
         SA, SB = 0.70 * E, 0.42 * E        # socket-hollow ellipse
         for i in range(len(fused)):
             dx = fused[i, 0] - O[0]
@@ -295,7 +297,11 @@ def carve_eye_sockets(fused):
             r2 = rx * rx + ry * ry
             if r2 < (0.98 * R) ** 2:
                 sz = center[2] - np.sqrt(max(R * R - r2, 0.0))
-                rho_o2 = (u / OA) ** 2 + (v / OB) ** 2
+                dxo = fused[i, 0] - Oc[0]
+                dyo = fused[i, 1] - Oc[1]
+                uo = dxo * ex2[0] + dyo * ex2[1]
+                vo = dxo * ey2[0] + dyo * ey2[1]
+                rho_o2 = (uo / OA) ** 2 + (vo / OB) ** 2
                 if rho_o2 < 0.92 * 0.92:
                     fused[i, 2] = max(fused[i, 2], sz + 0.08 * R)   # inside opening: behind globe
                 else:
@@ -320,7 +326,7 @@ def cut_eye_openings(fused, tris):
         CI, CO = fused[eye["inner"]][:2], fused[eye["outer"]][:2]
         E = float(np.linalg.norm(CO - CI)) or 1e-6
         ex2 = (CO - CI) / E
-        openings.append(((CI + CO) / 2.0, ex2, np.array([-ex2[1], ex2[0]]), 0.52 * E, 0.16 * E))
+        openings.append((((CI + CO) / 2.0) + np.array([0.0, 0.06 * E]), ex2, np.array([-ex2[1], ex2[0]]), 0.47 * E, 0.13 * E))
     kept = []
     for t in tris:
         c = np.mean([fused[k][:2] for k in t], axis=0)
@@ -329,7 +335,7 @@ def cut_eye_openings(fused, tris):
             d = c - O
             u = d @ ex2
             v = d @ ey2
-            if (u / OA) ** 2 + (v / OB) ** 2 < 0.95 * 0.95:
+            if (u / OA) ** 2 + (v / OB) ** 2 < 0.90 * 0.90:  # <0.95: coarse base tris dilate the hole
                 inside = True
                 break
         if not inside:
@@ -617,16 +623,17 @@ def eyeball_sphere(spec, rings=16, segs=22, phi_max=1.85):
 
 def make_eyeball_texture(iris_frac, path):
     """Painted eyeball: sclera with faint veins, hazel iris with radial
-    striations, limbal ring, pupil, highlight. Drawn supersampled."""
+    striations, limbal ring, pupil (no painted highlight — the
+    material's specular provides it; a painted dot reads as a sticker)."""
     from PIL import Image, ImageDraw
     S = 1024
-    img = Image.new("RGB", (S, S), (238, 231, 214))
+    img = Image.new("RGB", (S, S), (233, 224, 203))
     d = ImageDraw.Draw(img, "RGBA")
     cx = cy = S / 2.0
     # gentle radial shading toward the rim
     for rr in range(int(S * 0.5), int(S * 0.30), -6):
         t = (rr / S - 0.30) / 0.20
-        col = (int(238 - 22 * (1 - t)), int(231 - 24 * (1 - t)), int(214 - 28 * (1 - t)), 255)
+        col = (int(233 - 40 * (1 - t)), int(224 - 42 * (1 - t)), int(203 - 46 * (1 - t)), 255)
         d.ellipse([cx - rr, cy - rr, cx + rr, cy + rr], outline=col, width=6)
     rng = np.random.default_rng(777)
     for _ in range(30):  # sclera veins near the rim
@@ -636,23 +643,30 @@ def make_eyeball_texture(iris_frac, path):
         x1, y1 = cx + np.cos(ang) * r0, cy + np.sin(ang) * r0
         x2 = x1 + np.cos(ang + (rng.random() - 0.5)) * ln
         y2 = y1 + np.sin(ang + (rng.random() - 0.5)) * ln
-        d.line([x1, y1, x2, y2], fill=(180, 90, 80, 70), width=3)
-    ir = iris_frac * S
-    for rr, col in [(ir, (84, 55, 26, 255)), (ir * 0.92, (109, 76, 38, 255)),
-                    (ir * 0.80, (138, 100, 54, 255)), (ir * 0.62, (160, 120, 66, 255))]:
-        d.ellipse([cx - rr, cy - rr, cx + rr, cy + rr], fill=col)
+        d.line([x1, y1, x2, y2], fill=(180, 90, 80, 50), width=3)
+    ir = iris_frac * S * 0.92
+    # inner-corner pink tint (texture -x is the inner side for BOTH eyes,
+    # since ex points inner->outer; kept outside the iris rim)
+    d.ellipse([cx - S * 0.52, cy - S * 0.13, cx - S * 0.26, cy + S * 0.13],
+              fill=(196, 130, 110, 55))
+    # smooth radial iris: 48 thin rings, no stepped bullseye bands
+    _cin, _cout = (150, 116, 68), (64, 42, 22)
+    for _k in range(48, 0, -1):
+        _t = _k / 48.0
+        _col = tuple(int(_cin[i] + (_cout[i] - _cin[i]) * _t) for i in range(3)) + (255,)
+        _rr = ir * _t
+        d.ellipse([cx - _rr, cy - _rr, cx + _rr, cy + _rr], fill=_col)
     for _ in range(260):  # iris striations
         ang = rng.random() * 2 * np.pi
         r1 = ir * (0.34 + rng.random() * 0.08)
         r2 = ir * (0.78 + rng.random() * 0.20)
-        col = (214, 178, 120, 90) if rng.random() > 0.5 else (46, 30, 12, 90)
+        col = (196, 158, 102, 70) if rng.random() > 0.5 else (40, 26, 12, 80)
         d.line([cx + np.cos(ang) * r1, cy + np.sin(ang) * r1,
                 cx + np.cos(ang) * r2, cy + np.sin(ang) * r2], fill=col, width=2)
-    d.ellipse([cx - ir, cy - ir, cx + ir, cy + ir], outline=(30, 20, 10, 230),
-              width=max(3, int(ir * 0.05)))
-    d.ellipse([cx - ir * 0.34, cy - ir * 0.34, cx + ir * 0.34, cy + ir * 0.34], fill=(10, 8, 6, 255))
-    hx, hy, hr = cx - ir * 0.34, cy - ir * 0.38, ir * 0.13
-    d.ellipse([hx - hr, hy - hr, hx + hr, hy + hr], fill=(255, 255, 255, 150))
+    d.ellipse([cx - ir, cy - ir, cx + ir, cy + ir], outline=(26, 17, 8, 210),
+              width=max(3, int(ir * 0.04)))
+    d.ellipse([cx - ir * 0.30, cy - ir * 0.30, cx + ir * 0.30, cy + ir * 0.30], fill=(30, 20, 10, 150))  # soft pupil fringe
+    d.ellipse([cx - ir * 0.26, cy - ir * 0.26, cx + ir * 0.26, cy + ir * 0.26], fill=(12, 10, 8, 255))
     img.resize((256, 256), Image.LANCZOS).save(path)
 
 

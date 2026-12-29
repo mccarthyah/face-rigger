@@ -646,7 +646,7 @@ func _setup_photo_head() -> void:
 	var eye_mat := StandardMaterial3D.new()
 	if eye_tex != null:
 		eye_mat.albedo_texture = eye_tex
-	eye_mat.roughness = 0.28
+	eye_mat.roughness = 0.5
 	var gi := 0
 	for mi_v in meshes:
 		var mi = mi_v as MeshInstance3D

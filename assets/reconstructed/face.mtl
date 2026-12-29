@@ -12,8 +12,8 @@ Ks 0.02 0.02 0.02
 Ns 8
 map_Kd hair_texture.png
 newmtl skin
-Ka 0.894 0.698 0.639
-Kd 0.894 0.698 0.639
+Ka 0.867 0.616 0.569
+Kd 0.867 0.616 0.569
 Ks 0.04 0.04 0.04
 Ns 14
 newmtl eyeball
