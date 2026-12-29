@@ -18,6 +18,7 @@ const PARAMS = [
   { id: 'jaw',   label: 'Jaw drop',    min: 0, max: 1, def: 0, fmt: v => Math.round(v * 100) + '%' },
   { id: 'smile', label: 'Smile',       min: 0, max: 1, def: 0, fmt: v => Math.round(v * 100) + '%' },
   { id: 'brow',  label: 'Brow raise',  min: 0, max: 1, def: 0, fmt: v => Math.round(v * 100) + '%' },
+  { id: 'relief', label: 'Depth relief', min: 0.6, max: 1.7, def: 1.0, fmt: v => v.toFixed(2) + '×' },
   { group: 'Pose & scene' },
   { id: 'turn',  label: 'Turn',  min: -70, max: 70, def: 0, fmt: v => Math.round(v) + '°' },
   { id: 'nod',   label: 'Nod',   min: -35, max: 35, def: 0, fmt: v => Math.round(v) + '°' },
@@ -143,19 +144,27 @@ function registerFaceMesh(mesh) {
   faceMesh = mesh;
   const pos = mesh.geometry.getAttribute('position');
   faceBase = new Float32Array(pos.array);
-  let minX = 1e9, maxX = -1e9, minY = 1e9, maxY = -1e9, maxZ = -1e9;
+  let minX = 1e9, maxX = -1e9, minY = 1e9, maxY = -1e9, maxZ = -1e9, minZ = 1e9;
   for (let i = 0; i < faceBase.length; i += 3) {
     minX = Math.min(minX, faceBase[i]); maxX = Math.max(maxX, faceBase[i]);
     minY = Math.min(minY, faceBase[i + 1]); maxY = Math.max(maxY, faceBase[i + 1]);
-    maxZ = Math.max(maxZ, faceBase[i + 2]);
+    maxZ = Math.max(maxZ, faceBase[i + 2]); minZ = Math.min(minZ, faceBase[i + 2]);
   }
-  faceBox = { minX, maxX, minY, maxY, maxZ, W: maxX - minX, H: maxY - minY, cx: (minX + maxX) / 2 };
+  const H0 = maxY - minY;
+  const eyeBand = [];
+  for (let i = 0; i < faceBase.length; i += 3) {
+    const fy = (faceBase[i + 1] - minY) / H0;
+    if (fy > 0.50 && fy < 0.64) eyeBand.push(faceBase[i + 2]);
+  }
+  eyeBand.sort((a, b) => a - b);
+  const zAnchor = eyeBand.length ? eyeBand[Math.floor(eyeBand.length / 2)] : (maxZ + minZ) / 2;
+  faceBox = { minX, maxX, minY, maxY, maxZ, minZ, W: maxX - minX, H: H0, cx: (minX + maxX) / 2, zAnchor };
   applyMorphs();
 }
 
 function applyMorphs() {
   if (!faceMesh || !faceBase || !faceBox) return;
-  const { minY, maxY, maxZ, W, H, cx } = faceBox;
+  const { minY, maxY, maxZ, W, H, cx, zAnchor } = faceBox;
   const pos = faceMesh.geometry.getAttribute('position');
   const a = pos.array;
   const jawTop = minY + 0.34 * H;
@@ -189,7 +198,7 @@ function applyMorphs() {
       const wz = clamp01((z - (maxZ - 0.35 * W)) / (0.35 * W));
       dy += P.brow * 0.035 * H * wy * wx * wz;
     }
-    a[i] = x + dx; a[i + 1] = y + dy; a[i + 2] = z + dz;
+    a[i] = x + dx; a[i + 1] = y + dy; a[i + 2] = zAnchor + (z - zAnchor) * P.relief + dz;
   }
   pos.needsUpdate = true;
   faceMesh.geometry.computeVertexNormals();
@@ -625,6 +634,55 @@ function buildHead() {
       const w = Math.pow(Math.min(1, Math.max(0, (e - 0.55) / 0.45)), 1.5) * 0.9;
       fused[i * 3] = (1 - w) * fused[i * 3] + w * refC[i * 3];
       fused[i * 3 + 1] = (1 - w) * fused[i * 3 + 1] + w * refC[i * 3 + 1];
+    }
+  }
+  // depth shaping (mirrors the offline pipeline): tapered gain around the
+  // eye plane + nose push + forehead/brow profile blend
+  {
+    const eyeZ = [33, 263, 468, 473].reduce((a, i) => a + fused[i * 3 + 2], 0) / 4;
+    const eyeY = [33, 263, 468, 473].reduce((a, i) => a + fused[i * 3 + 1], 0) / 4;
+    for (let i = 0; i < N; i++) {
+      const tp = Math.min(1, Math.max(0, (fused[i * 3 + 1] - (eyeY - 0.38 * fw)) / (0.38 * fw)));
+      const g = 1 + 0.28 * (0.25 + 0.75 * tp);
+      fused[i * 3 + 2] = eyeZ + (fused[i * 3 + 2] - eyeZ) * g;
+    }
+    const nx = fused[3], ny = fused[4];
+    for (let i = 0; i < N; i++) {
+      const d = Math.hypot(fused[i * 3] - nx, fused[i * 3 + 1] - ny);
+      fused[i * 3 + 2] -= Math.exp(-((d / (0.14 * fw)) ** 2)) * 0.050 * fw;
+    }
+    const topm = Array.from({ length: N }, (_, i) => fused[i * 3 + 1] < eyeY + 0.07 * fw);
+    const topYs = Array.from({ length: N }, (_, i) => fused[i * 3 + 1]).filter((_, i) => topm[i]);
+    if (topYs.length > 20) {
+      const NB = 10, yb = Array.from({ length: NB + 1 }, (_, k) => percentile(topYs, k * 100 / NB));
+      const meds = new Array(NB).fill(NaN);
+      for (let b = 0; b < NB; b++) {
+        const sel = [];
+        for (let i = 0; i < N; i++) {
+          if (topm[i] && Math.abs(fused[i * 3]) < 0.30 * fw && fused[i * 3 + 1] >= yb[b] && fused[i * 3 + 1] <= yb[b + 1]) sel.push(fused[i * 3 + 2]);
+        }
+        if (sel.length >= 3) meds[b] = percentile(sel, 50);
+      }
+      const okIdx = meds.map((v, i) => isNaN(v) ? -1 : i).filter(i => i >= 0);
+      if (okIdx.length >= 2) {
+        for (let b = 0; b < NB; b++) {
+          if (isNaN(meds[b])) {
+            let lo = null, hi = null;
+            for (const k of okIdx) { if (k < b) lo = k; if (k > b && hi === null) hi = k; }
+            meds[b] = lo === null ? meds[hi] : hi === null ? meds[lo] : meds[lo] + (meds[hi] - meds[lo]) * (b - lo) / (hi - lo);
+          }
+        }
+        for (let b = NB - 2; b >= 0; b--) meds[b] = Math.max(meds[b], meds[b + 1]);
+        const ms = meds.map((v, b) => b > 0 && b < NB - 1 ? 0.25 * meds[b - 1] + 0.5 * v + 0.25 * meds[b + 1] : v);
+        for (let i = 0; i < N; i++) {
+          if (!topm[i]) continue;
+          let band = NB - 1;
+          for (let b = 0; b < NB; b++) { if (fused[i * 3 + 1] <= yb[b + 1]) { band = b; break; } }
+          const lat = Math.min(1, Math.max(0, 1 - (fused[i * 3] / (0.5 * fw)) ** 2));
+          const w = 0.85 * lat;
+          fused[i * 3 + 2] = (1 - w) * fused[i * 3 + 2] + w * ms[band];
+        }
+      }
     }
   }
   // front-spike filter

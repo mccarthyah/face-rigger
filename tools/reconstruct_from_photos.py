@@ -405,6 +405,48 @@ def reconstruct(image_paths, out_dir, reference_hint=None):
             if _adj[_i]:
                 _new[_i] = fused[_i] + 0.30 * (np.mean([fused[_j] for _j in _adj[_i]], axis=0) - fused[_i])
         fused = _new
+    # depth shaping: mid-face depth is compressed (monocular z + smoothing
+    # erosion); amplify around the eye plane and push the nose out.
+    _eye_z = float(np.mean([fused[i][2] for i in (33, 263, 468, 473)]))
+    _eye_y = float(np.mean([fused[i][1] for i in (33, 263, 468, 473)]))
+    _dgain = 1.28
+    # taper the gain toward the hairline: top verts sit in front of the eye
+    # plane in MediaPipe z and must not be pushed into a visor shelf
+    _taper = np.clip((fused[:, 1] - (_eye_y - 0.38 * face_w)) / (0.38 * face_w), 0.0, 1.0)
+    _g = 1.0 + (_dgain - 1.0) * (0.25 + 0.75 * _taper)
+    fused[:, 2] = _eye_z + (fused[:, 2] - _eye_z) * _g
+    _nd = np.linalg.norm(fused[:, :2] - fused[1, :2], axis=1)
+    fused[:, 2] -= np.exp(-((_nd / (0.14 * face_w)) ** 2)) * 0.050 * face_w
+    print(f"Depth shaping: gain {_dgain} (tapered at hairline) around eye plane + nose push")
+
+    # forehead profile blend: top-band z is noisy (and the hairline sits in
+    # front of the brow — anatomically backwards); lerp z toward a smooth,
+    # monotonic central profile, full weight at centre fading at the temples
+    _topm = fused[:, 1] < _eye_y + 0.07 * face_w  # include the brow band (forward z spike)
+    _central = np.abs(fused[:, 0]) < 0.30 * face_w
+    if _topm.sum() > 20:
+        _nb2 = 10
+        _yb = np.percentile(fused[_topm, 1], np.linspace(0, 100, _nb2 + 1))
+        _meds = np.full(_nb2, np.nan)
+        for _bi in range(_nb2):
+            _sel = _topm & _central & (fused[:, 1] >= _yb[_bi]) & (fused[:, 1] <= _yb[_bi + 1])
+            if _sel.sum() >= 3:
+                _meds[_bi] = float(np.median(fused[_sel, 2]))
+        _ok = ~np.isnan(_meds)
+        if _ok.sum() >= 2:
+            _meds = np.interp(np.arange(_nb2), np.where(_ok)[0], _meds[_ok])
+            for _bi in range(_nb2 - 2, -1, -1):  # monotonic: hairline behind brow
+                _meds[_bi] = max(_meds[_bi], _meds[_bi + 1])
+            _ms = _meds.copy()
+            for _bi in range(1, _nb2 - 1):
+                _ms[_bi] = 0.25 * _meds[_bi - 1] + 0.5 * _meds[_bi] + 0.25 * _meds[_bi + 1]
+            _band = np.clip(np.searchsorted(_yb, fused[:, 1]) - 1, 0, _nb2 - 1)
+            _prof = _ms[_band]
+            _lat = np.clip(1.0 - (fused[:, 0] / (0.5 * face_w)) ** 2, 0.0, 1.0)
+            _wgt = 0.85 * _lat
+            fused[_topm, 2] = (1 - _wgt[_topm]) * fused[_topm, 2] + _wgt[_topm] * _prof[_topm]
+            print("Forehead profile blend applied")
+
     # drop triangles poking in front of the nose plane (spurious forehead spikes)
     _nose_z = fused[1][2]
     tris = [t for t in tris if all(fused[k][2] > _nose_z - 0.12 * face_w for k in t)]
@@ -575,6 +617,7 @@ def reconstruct(image_paths, out_dir, reference_hint=None):
         "slots_missing": [s for s in all_slots if s not in slots_present],
         "landmarks": len(fused),
         "triangles": len(tris),
+        "depth_gain": 1.28,
         "note": "Minimum viable capture is front + both 45-degree views; both profiles are recommended.",
     }
     with open(os.path.join(out_dir, "report.json"), "w") as f:

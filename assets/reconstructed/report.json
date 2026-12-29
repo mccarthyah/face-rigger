@@ -54,5 +54,6 @@
   ],
   "landmarks": 478,
   "triangles": 918,
+  "depth_gain": 1.28,
   "note": "Minimum viable capture is front + both 45-degree views; both profiles are recommended."
 }
