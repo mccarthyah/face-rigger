@@ -1,0 +1,58 @@
+{
+  "views": [
+    {
+      "image": "portrait_spiderman_cap.jpg",
+      "yaw_ratio": 0.021,
+      "slot": "front",
+      "is_reference": false,
+      "mean_weight": 0.524
+    },
+    {
+      "image": "portrait_batman_comic_cap.jpg",
+      "yaw_ratio": 0.036,
+      "slot": "front",
+      "is_reference": false,
+      "mean_weight": 0.52
+    },
+    {
+      "image": "portrait_front_alt.jpg",
+      "yaw_ratio": 0.056,
+      "slot": "front",
+      "is_reference": false,
+      "mean_weight": 0.52
+    },
+    {
+      "image": "portrait_front.jpg",
+      "yaw_ratio": 0.095,
+      "slot": "front",
+      "is_reference": true,
+      "mean_weight": 0.6
+    },
+    {
+      "image": "portrait_home.jpg",
+      "yaw_ratio": 0.176,
+      "slot": "front",
+      "is_reference": false,
+      "mean_weight": 0.524
+    },
+    {
+      "image": "portrait_batman_black_cap.jpg",
+      "yaw_ratio": 0.374,
+      "slot": "right45",
+      "is_reference": false,
+      "mean_weight": 0.487
+    }
+  ],
+  "slots_present": [
+    "front",
+    "right45"
+  ],
+  "slots_missing": [
+    "left45",
+    "leftProfile",
+    "rightProfile"
+  ],
+  "landmarks": 478,
+  "triangles": 918,
+  "note": "Minimum viable capture is front + both 45-degree views; both profiles are recommended."
+}

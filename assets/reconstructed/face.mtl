@@ -1,0 +1,18 @@
+# Face Rigger reconstruction materials
+newmtl face
+Ka 1 1 1
+Kd 1 1 1
+Ks 0.05 0.05 0.05
+Ns 18
+map_Kd texture.jpg
+newmtl hair
+Ka 1 1 1
+Kd 1 1 1
+Ks 0.02 0.02 0.02
+Ns 8
+map_Kd hair_texture.png
+newmtl skin
+Ka 0.894 0.698 0.639
+Kd 0.894 0.698 0.639
+Ks 0.04 0.04 0.04
+Ns 14

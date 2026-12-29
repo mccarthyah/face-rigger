@@ -1,11 +1,24 @@
 # Face Rigger — parametric head & face simulation (Godot 4.8)
 
-A Godot 4.8 project that builds a stylised-but-personal 3D head from a set of
-reference portraits, with a full panel of adjustment sliders: head shape,
-features, hair & beard, skin, expression/pose and scene. The head is a
-parametric mesh (generated in `scripts/main.gd`) wearing separate brow, eye,
-nose, mouth, moustache/goatee, hair, surgical-cap and glasses rigs, so every
-slider moves real geometry.
+A Godot 4.8 project with two heads:
+
+1. **Photo head (default)** — a textured 3D mesh reconstructed from real
+   multi-angle portraits (`assets/reconstructed/face.obj`, built by
+   `tools/reconstruct_from_photos.py`). This is your actual face: photographic
+   texture, landmark-accurate surface, hair shell/ears/neck completion.
+   Toggle it off in the panel to fall back to the sculpted rig.
+2. **Sculpted rig** — a fully parametric mesh (generated in
+   `scripts/main.gd`) with brow, eye, nose, mouth, moustache/goatee, hair,
+   surgical-cap and glasses rigs and the full slider panel (head shape,
+   features, hair & beard, skin, expression/pose, scene).
+
+**How many angles does the photo head need?** Minimum **3 views** — front +
+both 45° turns. Recommended **5** — add both ±90° profiles (they sharpen the
+sides of the head and the ears). The back of the head is never photographed
+(even a Face ID scan doesn't see it), so it's inferred as a hair shell. The
+current build uses portrait photos: front + right 45° are covered; capturing
+the missing left 45° and both profiles improves the sides. The web viewer
+below can capture all five live from your webcam, Face ID-style.
 
 ## Likeness defaults (read from your photos)
 
@@ -86,33 +99,48 @@ static hosting without SharedArrayBuffer:
    `serve_web.py` automatically serves `web_export/` once an export exists;
    before that it serves the browser mirror preview described below.
 
-## Browser mirror preview (`index.html` / `app.js` / `style.css`)
+## Web viewer + live camera build (`index.html` / `app.js` / `style.css`)
 
-The repo root is also a dependency-free web page that mirrors the Godot
-parameter set 1:1 (same ids, defaults, presets, blink/talk/idle logic) and
-draws the face on a `<canvas>`. It exists so the likeness can be tuned
-instantly in any browser — including Arena's live preview — and it shares its
-parameter definitions with the Godot project: **if you change a default or
-add a slider, change both `scripts/main.gd` and `app.js`** (`DEFAULTS`/`DEFS`).
-The Godot build is the canonical 3D version; the mirror is front-view only
-and fakes yaw/pitch with a squash transform.
+A Three.js page that loads the same reconstructed mesh Godot uses
+(`assets/reconstructed/face.obj` + `texture.jpg`), with orbit/zoom and
+sliders for head width/height/depth, jaw drop, smile, brow raise, pose and
+light. It also has a **live camera mode**: webcam + MediaPipe FaceMesh
+(captures front / ±45° / ±90° guided by a live yaw readout), then fuses the
+angles in JavaScript (affine alignment + depth transfer + Delaunay mesh +
+per-view texture atlas — the same algorithm as the Python tool) into a fresh
+head on the spot. Three.js/MediaPipe/d3-delaunay load from CDN, so it needs
+internet once; serve over HTTP/HTTPS (`python3 tools/serve_web.py`, or the
+published Pages build).
 
 > Sandbox note: this workspace's network blocks the GitHub release-asset
 > host, so the 67 MB Godot editor binary and the 1.3 GB template pack could
 > not be pulled in here to produce the `.wasm` export directly. That's why
 > the export is one command (`tools/export_web.sh`) on a machine that has
-> the Drive files, while the mirror preview covers interactive tuning in
-> the meantime. The GDScript parses clean with `gdparse` (gdtoolkit).
+> the Drive files. The GDScript parses clean with `gdparse` (gdtoolkit).
+
+## Rebuilding the photo head offline
+
+```bash
+pip install mediapipe==0.10.21 numpy==1.26.4 scipy==1.11.4 Pillow \
+    --no-deps opencv-python-headless==4.10.0.84   # pinned stack, see tool docstring
+python3 tools/reconstruct_from_photos.py front.jpg left45.jpg right45.jpg \
+    left_profile.jpg right_profile.jpg --reference front.jpg
+```
+
+Outputs `face.obj`/`face.mtl`/`texture.jpg`/`hair_texture.png`/
+`topology.json`/`report.json` into `assets/reconstructed/` (delete nothing
+else — Godot and the web viewer pick the files up automatically). The report
+lists which angle slots your photo set covers.
 
 ## GitHub Pages
 
 The playable web build is published at
 <https://mccarthyah.github.io/face-rigger/> by the GitHub Actions workflow in
 `.github/workflows/pages.yml`, which uploads the `docs/` folder on every push
-to this branch (and to `main` after merge). `docs/` is a copy of the browser
-mirror (`index.html`/`app.js`/`style.css`) — regenerate it after changing the
-mirror with `./tools/sync_pages.sh`, then commit and push; the workflow
-redeploys automatically.
+to this branch (and to `main` after merge). `docs/` is a copy of the web
+viewer (`index.html`/`app.js`/`style.css` + the reconstructed mesh) — regenerate
+it after changing the viewer with `./tools/sync_pages.sh`, then commit and push;
+the workflow redeploys automatically.
 
 To publish the Godot web export instead once you've built it locally, copy
 `web_export/*` over `docs/` (keeping `docs/.nojekyll`), commit, and push.
@@ -126,13 +154,15 @@ scripts/main.gd          the whole rig: parametric head mesh, features,
                          hair/beard/caps/glasses, pose & expression
                          animation, slider UI, presets, save/load
 assets/reference/        downscaled portraits the likeness was read from
+assets/reconstructed/    photo-reconstructed head mesh (face.obj + textures)
 export_presets.cfg       Web preset (single-threaded, web_export/index.html)
 tools/export_web.sh      one-command Godot 4.8 web export
 tools/serve_web.py       static server with .wasm MIME + COOP/COEP headers
-tools/sync_pages.sh      regenerate docs/ (the GitHub Pages build) from the mirror
+tools/reconstruct_from_photos.py  offline multi-angle photo -> 3D head pipeline
+tools/sync_pages.sh      regenerate docs/ (the GitHub Pages build) from the mirror + mesh
 .github/workflows/pages.yml  deploys docs/ to GitHub Pages on push
-docs/                    GitHub Pages build (copy of the browser mirror)
-index.html/app.js/style.css  browser mirror preview (same sliders)
+docs/                    GitHub Pages build (web viewer + reconstructed mesh)
+index.html/app.js/style.css  Three.js photo-head viewer + live camera capture
 icon.svg                 project icon
 ```
 

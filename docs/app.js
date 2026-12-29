@@ -1,797 +1,719 @@
-'use strict';
-/* Face Rigger — browser mirror preview.
-   Mirrors scripts/main.gd (Godot 4.8): same parameter ids, defaults,
-   presets and animation logic, rendered on a 2D canvas so the sliders
-   can be tuned instantly in any browser. The Godot project is the
-   canonical version; export it with tools/export_web.sh. */
+// Face Rigger — photo-reconstructed head viewer + live camera capture build.
+// Viewer mesh: assets/reconstructed/face.obj (tools/reconstruct_from_photos.py).
+// Live mode: MediaPipe FaceMesh captures -> same fusion math in JS -> new mesh.
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { OBJLoader } from 'three/addons/loaders/OBJLoader.js';
 
-const GROUP_ORDER = ["Head shape", "Features", "Hair & beard", "Skin", "Expression & pose", "Scene"];
-const DEFS = [
-  ["head_width", "Head width", 0.80, 1.20, 0.01, "Head shape"],
-  ["head_height", "Head height", 0.85, 1.22, 0.01, "Head shape"],
-  ["head_depth", "Head depth", 0.82, 1.18, 0.01, "Head shape"],
-  ["jaw_taper", "Jaw taper", 0, 1, 0.01, "Head shape"],
-  ["cheek_fullness", "Cheek fullness", 0, 1, 0.01, "Head shape"],
-  ["forehead_height", "Forehead height", 0, 1, 0.01, "Head shape"],
-  ["chin_protrusion", "Chin protrusion", 0, 1, 0.01, "Head shape"],
-  ["neck_thickness", "Neck thickness", 0.6, 1.4, 0.01, "Head shape"],
-  ["eye_size", "Eye size", 0.30, 1.30, 0.01, "Features"],
-  ["eye_spacing", "Eye spacing", 0.30, 0.70, 0.01, "Features"],
-  ["eye_opening", "Eyelid openness", 0, 1, 0.01, "Features"],
-  ["brow_thickness", "Brow thickness", 0.10, 1.50, 0.01, "Features"],
-  ["brow_height", "Brow height", 0, 1, 0.01, "Features"],
-  ["glasses_height", "Glasses on head ↑", 0, 1, 0.01, "Features"],
-  ["nose_size", "Nose size", 0.30, 1.40, 0.01, "Features"],
-  ["nose_length", "Nose length", 0, 1, 0.01, "Features"],
-  ["nose_width", "Nose width", 0, 1, 0.01, "Features"],
-  ["ear_size", "Ear size", 0, 1.20, 0.01, "Features"],
-  ["lip_fullness", "Lip fullness", 0, 1, 0.01, "Features"],
-  ["beard_coverage", "Beard coverage", 0, 1, 0.01, "Hair & beard"],
-  ["beard_grey", "Beard greyness", 0, 1, 0.01, "Hair & beard"],
-  ["moustache_size", "Moustache size", 0, 1, 0.01, "Hair & beard"],
-  ["hair_grey", "Hair greyness", 0, 1, 0.01, "Hair & beard"],
-  ["hairline_recede", "Hairline recede", 0, 1, 0.01, "Hair & beard"],
-  ["hair_thickness", "Hair thickness", 0, 1, 0.01, "Hair & beard"],
-  ["skin_tone", "Skin tone", 0, 1, 0.01, "Skin"],
-  ["skin_ruddiness", "Skin ruddiness", 0, 1, 0.01, "Skin"],
-  ["smile", "Smile", 0, 1, 0.01, "Expression & pose"],
-  ["mouth_open", "Mouth open", 0, 1, 0.01, "Expression & pose"],
-  ["brow_raise", "Brow raise", 0, 1, 0.01, "Expression & pose"],
-  ["brow_furrow", "Brow furrow", 0, 1, 0.01, "Expression & pose"],
-  ["head_yaw", "Head yaw °", -60, 60, 0.5, "Expression & pose"],
-  ["head_pitch", "Head pitch °", -35, 35, 0.5, "Expression & pose"],
-  ["head_roll", "Head roll °", -25, 25, 0.5, "Expression & pose"],
-  ["light_angle", "Key light angle °", -90, 90, 1, "Scene"],
-  ["camera_distance", "Camera distance", 3.0, 7.0, 0.05, "Scene"],
+const $ = id => document.getElementById(id);
+const status = (msg, err) => { const el = $('status'); el.textContent = msg; el.classList.toggle('err', !!err); };
+
+/* ---------------- parameters / sliders ---------------- */
+const PARAMS = [
+  { group: 'Head shape' },
+  { id: 'width',  label: 'Width',  min: 0.85, max: 1.15, def: 1.0,  fmt: v => v.toFixed(2) },
+  { id: 'height', label: 'Height', min: 0.88, max: 1.12, def: 1.0,  fmt: v => v.toFixed(2) },
+  { id: 'depth',  label: 'Depth',  min: 0.85, max: 1.20, def: 1.0,  fmt: v => v.toFixed(2) },
+  { group: 'Features (morphs)' },
+  { id: 'jaw',   label: 'Jaw drop',    min: 0, max: 1, def: 0, fmt: v => Math.round(v * 100) + '%' },
+  { id: 'smile', label: 'Smile',       min: 0, max: 1, def: 0, fmt: v => Math.round(v * 100) + '%' },
+  { id: 'brow',  label: 'Brow raise',  min: 0, max: 1, def: 0, fmt: v => Math.round(v * 100) + '%' },
+  { group: 'Pose & scene' },
+  { id: 'turn',  label: 'Turn',  min: -70, max: 70, def: 0, fmt: v => Math.round(v) + '°' },
+  { id: 'nod',   label: 'Nod',   min: -35, max: 35, def: 0, fmt: v => Math.round(v) + '°' },
+  { id: 'light', label: 'Light', min: 0.3, max: 1.8, def: 1.0, fmt: v => v.toFixed(2) },
 ];
-const DEFAULTS = {
-  head_width: 1.03, head_height: 1.00, head_depth: 0.98,
-  jaw_taper: 0.45, cheek_fullness: 0.72, forehead_height: 0.58,
-  chin_protrusion: 0.42, neck_thickness: 1.00,
-  eye_size: 0.78, eye_spacing: 0.50, eye_opening: 0.85,
-  brow_thickness: 0.85, brow_height: 0.45, glasses_height: 0.55,
-  nose_size: 0.78, nose_length: 0.62, nose_width: 0.55,
-  ear_size: 0.55, lip_fullness: 0.48,
-  beard_coverage: 0.82, beard_grey: 0.88, moustache_size: 0.68,
-  hair_grey: 0.42, hairline_recede: 0.38, hair_thickness: 0.72,
-  skin_tone: 0.42, skin_ruddiness: 0.62,
-  smile: 0.38, mouth_open: 0.06, brow_raise: 0.18, brow_furrow: 0.12,
-  head_yaw: -6, head_pitch: 3, head_roll: 0,
-  light_angle: 35, camera_distance: 4.3,
+const P = {};
+for (const p of PARAMS) if (p.id) P[p.id] = p.def;
+
+const PRESETS = {
+  0: {}, // reference = defaults (handled below)
+  1: { width: 0.93, height: 1.04, jaw: 0, smile: 0.1, brow: 0.1 },
+  2: { width: 1.08, height: 0.98, jaw: 0.35, smile: 0.05, brow: 0 },
+  3: { smile: 0.85, jaw: 0.3, brow: 0.15 },
+  4: { brow: 0.9, smile: 0.08, jaw: 0.45 },
+  5: { turn: 38, nod: 4 },
 };
-const CAP_STYLES = [
-  { name: "Batman black/yellow", base: "#17171c", band: "#0d0d10", mode: "bats" },
-  { name: "Batman comic", base: "#c8bfa5", band: "#141418", mode: "comic" },
-  { name: "Spider-Man", base: "#166d8a", band: "#24507e", mode: "spider" },
-  { name: "Pirate", base: "#9dbccd", band: "#8aa9bd", mode: "pirate" },
-  { name: "Ghibli", base: "#93b6d9", band: "#7fa3c4", mode: "ghibli" },
-];
+const DEFAULTS = { ...P };
 
-let params = { ...DEFAULTS };
-let toggles = { idle: true, talk: false, follow: false, cap: false, glasses: true, reference: false };
-let capStyle = 0;
-let camYawOff = 0, camPitchOff = 0, dragging = false, lastPX = 0, lastPY = 0;
-let look = { x: 0, y: 0, sx: 0, sy: 0 };
-let blink = { timer: 2.6, t: 1, on: false, amt: 0 };
-let simTime = 0;
-
-// ---------------------------------------------------------------- helpers
-const $ = (id) => document.getElementById(id);
-const p = (id) => params[id] ?? 0;
-const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
-const lerp = (a, b, t) => a + (b - a) * t;
-const d2r = (d) => (d * Math.PI) / 180;
-const smoothstep = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
-const hw = () => p("head_width") * 0.92;
-const hh = () => p("head_height") * 1.05;
-function mulberry(seed) {
-  let a = seed >>> 0;
-  return function () {
-    a |= 0; a = (a + 0x6d2b79f5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
-function lerpC(c1, c2, t) { return [lerp(c1[0], c2[0], t), lerp(c1[1], c2[1], t), lerp(c1[2], c2[2], t)]; }
-function css(c, a = 1) { return `rgba(${c[0] | 0},${c[1] | 0},${c[2] | 0},${a})`; }
-function shade(c, f) { return [clamp(c[0] * f, 0, 255), clamp(c[1] * f, 0, 255), clamp(c[2] * f, 0, 255)]; }
-function skinRGB() {
-  let c = lerpC([253, 209, 176], [189, 133, 97], p("skin_tone"));
-  c = lerpC(c, [237, 143, 117], p("skin_ruddiness") * 0.16);
-  return c;
-}
-function fmt(v, step) { return step >= 1 ? String(Math.round(v)) : v.toFixed(2); }
-function pointInPoly(pt, poly) {
-  const [x, y] = pt;
-  let inside = false;
-  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
-    const [xi, yi] = poly[i], [xj, yj] = poly[j];
-    if ((yi > y) !== (yj > y) && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) inside = !inside;
-  }
-  return inside;
-}
-
-// ---------------------------------------------------------------- UI
-const sliderEls = {};
 function buildSliders() {
-  const host = $("sliders");
-  host.innerHTML = "";
-  for (const group of GROUP_ORDER) {
-    const h = document.createElement("div");
-    h.className = "group";
-    h.textContent = group;
-    host.appendChild(h);
-    for (const [id, label, min, max, step] of DEFS.filter((d) => d[5] === group)) {
-      const row = document.createElement("div");
-      row.className = "slider-row";
-      const lab = document.createElement("label");
-      lab.textContent = label;
-      lab.htmlFor = "s-" + id;
-      const input = document.createElement("input");
-      input.type = "range";
-      input.id = "s-" + id;
-      input.min = min; input.max = max; input.step = step; input.value = p(id);
-      const out = document.createElement("output");
-      out.textContent = fmt(p(id), step);
-      input.addEventListener("input", () => {
-        params[id] = parseFloat(input.value);
-        out.textContent = fmt(params[id], step);
-      });
-      row.append(lab, input, out);
-      host.appendChild(row);
-      sliderEls[id] = { input, out, step };
+  const host = $('sliders');
+  host.innerHTML = '';
+  for (const p of PARAMS) {
+    if (p.group) {
+      const h = document.createElement('div');
+      h.className = 'sgroup'; h.textContent = p.group;
+      host.appendChild(h);
+      continue;
     }
-  }
-}
-function syncUI() {
-  for (const [id, s] of Object.entries(sliderEls)) {
-    s.input.value = p(id);
-    s.out.textContent = fmt(p(id), s.step);
-  }
-  for (const [id, el] of Object.entries(toggleEls)) el.checked = !!toggles[id];
-  $("capStyle").value = String(capStyle);
-  $("refWrap").hidden = !toggles.reference;
-}
-function setParam(id, v) {
-  params[id] = clamp(v, sliderEls[id] ? parseFloat(sliderEls[id].input.min) : v, sliderEls[id] ? parseFloat(sliderEls[id].input.max) : v);
-  const s = sliderEls[id];
-  if (s) { s.input.value = params[id]; s.out.textContent = fmt(params[id], s.step); }
-}
-function setStatus(msg) { $("status").textContent = msg; }
-
-const toggleEls = {};
-function bindUI() {
-  buildSliders();
-  for (const id of Object.keys(toggles)) {
-    const el = $("tgl-" + id);
-    toggleEls[id] = el;
-    el.addEventListener("change", () => {
-      toggles[id] = el.checked;
-      if (id === "reference") $("refWrap").hidden = !el.checked;
+    const row = document.createElement('div');
+    row.className = 'srow';
+    row.innerHTML = `<label for="s-${p.id}">${p.label}</label>
+      <input type="range" id="s-${p.id}" min="${p.min}" max="${p.max}" step="0.01" value="${P[p.id]}">
+      <output id="o-${p.id}">${p.fmt(P[p.id])}</output>`;
+    host.appendChild(row);
+    const input = row.querySelector('input');
+    input.addEventListener('input', () => {
+      P[p.id] = parseFloat(input.value);
+      $(`o-${p.id}`).textContent = p.fmt(P[p.id]);
+      applyParams();
     });
   }
-  $("capStyle").addEventListener("change", (e) => { capStyle = parseInt(e.target.value, 10); });
-  $("applyPreset").addEventListener("click", applyPreset);
-  $("reset").addEventListener("click", resetLikeness);
-  $("save").addEventListener("click", savePreset);
-  $("load").addEventListener("click", loadPreset);
 }
-
-function applyOverrides(o) { for (const [k, v] of Object.entries(o)) params[k] = v; syncUI(); }
-function applyPreset() {
-  const idx = parseInt($("preset").value, 10);
-  if (idx === 0) { resetLikeness(); setStatus("Reference likeness applied (from your portraits)."); }
-  else if (idx === 1) { applyOverrides({ beard_coverage: 0, moustache_size: 0, hair_grey: 0.15, beard_grey: 0.30, forehead_height: 0.40, cheek_fullness: 0.50, skin_ruddiness: 0.28, jaw_taper: 0.38, hairline_recede: 0.18, smile: 0.30, brow_thickness: 0.65 }); setStatus("Clean-shaven younger look applied."); }
-  else if (idx === 2) { applyOverrides({ beard_coverage: 1, beard_grey: 1, moustache_size: 1, hair_grey: 0.72, cheek_fullness: 0.78, skin_ruddiness: 0.62 }); setStatus("Full grey beard applied."); }
-  else if (idx === 3) { toggles.cap = true; toggles.glasses = true; capStyle = 0; syncUI(); setStatus("Batman black/yellow cap + glasses up (as in your photos)."); }
-  else if (idx === 4) { toggles.cap = true; toggles.glasses = true; capStyle = 2; syncUI(); setStatus("Spider-Man cap applied."); }
-  else if (idx === 5) { toggles.talk = true; toggles.idle = true; applyOverrides({ mouth_open: 0.22, smile: 0.22 }); setStatus("Talking head on — watch the jaw, lips and beard move."); }
-}
-function resetLikeness() {
-  params = { ...DEFAULTS };
-  toggles = { idle: true, talk: false, follow: false, cap: false, glasses: true, reference: false };
-  capStyle = 0;
-  syncUI();
-  setStatus("Reset to reference likeness.");
-}
-function savePreset() {
-  try {
-    localStorage.setItem("face-rig-preset-v1", JSON.stringify({ params, toggles, capStyle }));
-    setStatus("Saved slider preset in this browser.");
-  } catch (e) { setStatus("Save unavailable in this browser context."); }
-}
-function loadPreset() {
-  try {
-    const raw = localStorage.getItem("face-rig-preset-v1");
-    if (!raw) { setStatus("No saved preset yet — move some sliders, then Save."); return; }
-    const d = JSON.parse(raw);
-    if (d.params) for (const k of Object.keys(DEFAULTS)) if (k in d.params) params[k] = d.params[k];
-    if (d.toggles) Object.assign(toggles, d.toggles);
-    if (typeof d.capStyle === "number") capStyle = d.capStyle;
-    syncUI();
-    setStatus("Loaded saved slider preset.");
-  } catch (e) { setStatus("Could not load the saved preset."); }
-}
-
-// ---------------------------------------------------------------- canvas
-const cv = $("view");
-const ctx = cv.getContext("2d");
-const CX = 360, CY = 330;
-let K = 168;
-
-function deform(ux, uy) {
-  let gx = ux * hw();
-  let gy = uy * hh();
-  const jawT = smoothstep(0.05, 0.85, -uy);
-  gx *= 1 - p("jaw_taper") * 0.30 * jawT;
-  const chinT = smoothstep(0.55, 1.0, -uy);
-  gx *= 1 - chinT * 0.18;
-  const cheekBand = Math.exp(-Math.pow((uy + 0.22) / 0.30, 2));
-  gx += Math.sign(ux || 1) * cheekBand * p("cheek_fullness") * 0.10 * Math.abs(ux);
-  const foreT = smoothstep(0.25, 0.95, uy);
-  gy += foreT * p("forehead_height") * 0.10;
-  const neckT = smoothstep(0.88, 1.0, -uy);
-  gx *= 1 - neckT * 0.45;
-  gy += neckT * 0.06;
-  return [gx, gy];
-}
-const X = (gx) => CX + gx * K;
-const Y = (gy) => CY - gy * K;
-
-function headOutline() {
-  // perimeter points in godot units, starting at the top, right side down
-  const pts = [];
-  const N = 44;
-  for (let i = 0; i <= N; i++) {
-    const t = (i / N) * Math.PI;
-    pts.push(deform(Math.sin(t), Math.cos(t)));
-  }
-  for (let i = 1; i < N; i++) {
-    const t = (i / N) * Math.PI;
-    pts.push(deform(-Math.sin(t), Math.cos(t)));
-  }
-  return pts;
-}
-function pathFromGodot(pts) {
-  ctx.beginPath();
-  pts.forEach(([gx, gy], i) => { const x = X(gx), y = Y(gy); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); });
-  ctx.closePath();
-}
-function topOfHead(gx) {
-  const ux = clamp(gx / hw(), -0.99, 0.99);
-  const uy = Math.sqrt(Math.max(0, 1 - ux * ux));
-  return deform(ux, uy)[1];
-}
-
-function drawStrands(poly, count, sampler, seed) {
-  const rng = mulberry(seed);
-  ctx.lineCap = "round";
-  for (let i = 0; i < count; i++) {
-    const [gx, gy] = sampler(rng);
-    const x = X(gx), y = Y(gy);
-    if (!pointInPoly([x, y], poly)) continue;
-    const s = sampler.draw(rng, gx, gy);
-    if (!s) continue;
-    ctx.strokeStyle = s.color;
-    ctx.lineWidth = s.width;
-    ctx.beginPath();
-    ctx.moveTo(x, y);
-    ctx.lineTo(x + s.dx, y + s.dy);
-    ctx.stroke();
+function syncSliders() {
+  for (const p of PARAMS) {
+    if (!p.id) continue;
+    const el = $(`s-${p.id}`); if (!el) continue;
+    el.value = P[p.id];
+    $(`o-${p.id}`).textContent = p.fmt(P[p.id]);
   }
 }
 
-function drawHairOrCap(outlineGodot) {
-  const recede = p("hairline_recede");
-  const frontY = 0.60 - recede * 0.25;
-  const isCap = toggles.cap;
-  // build the hair/cap region polygon (godot units)
-  const polyG = [];
-  const steps = 24;
-  for (let i = 0; i <= steps; i++) {
-    const gx = -hw() * 0.98 + (i / steps) * hw() * 1.96;
-    let gy = topOfHead(gx);
-    if (isCap) gy += 0.07;
-    polyG.push([gx * (isCap ? 1.05 : 1.01), gy]);
-  }
-  for (let i = steps; i >= 0; i--) {
-    const gx = -hw() * 0.98 + (i / steps) * hw() * 1.96;
-    const u = clamp(gx / hw(), -1, 1);
-    let gy = isCap ? 0.50 - 0.06 * u * u : frontY - 0.30 * u * u;
-    if (isCap) gy += 0.02;
-    polyG.push([gx * (isCap ? 1.05 : 1.01), gy]);
-  }
-  const poly = polyG.map(([gx, gy]) => [X(gx), Y(gy)]);
-  pathFromGodot(polyG);
+/* ---------------- three.js scene ---------------- */
+const container = $('gl');
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+container.appendChild(renderer.domElement);
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(38, 1, 0.05, 100);
+camera.position.set(0.85, 0.35, 3.3);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.target.set(0, -0.02, 0);
+controls.enableDamping = true;
+controls.minDistance = 1.2; controls.maxDistance = 8;
 
-  if (!isCap) {
-    ctx.fillStyle = css(lerpC([86, 66, 50], [150, 150, 146], p("hair_grey")));
-    ctx.fill();
-    const dark = [74, 56, 42], light = [222, 222, 216];
-    const thick = 0.6 + p("hair_thickness") * 0.9;
-    const sampler = Object.assign((rng) => [-1.05 + rng() * 2.1, 0.15 + rng() * 1.05], {
-      draw: (rng, gx, gy) => {
-        const len = (9 + rng() * 10) * thick;
-        const t = clamp(rng() * 0.75 + (p("hair_grey") - 0.4) * 0.55 + rng() * 0.2, 0, 1);
-        return { dx: gx * len * 0.42 + (rng() - 0.5) * 3, dy: -len, width: 2.0, color: css(lerpC(dark, light, t), 0.9) };
-      },
-    });
-    drawStrands(poly, 850, sampler, 4101);
-    // sideburns
-    ctx.strokeStyle = css(lerpC([80, 62, 47], [205, 205, 200], p("hair_grey") * 0.8 + 0.1));
-    ctx.lineWidth = 7 * thick;
-    for (const s of [-1, 1]) {
-      ctx.beginPath();
-      ctx.moveTo(X(s * hw() * 0.88), Y(0.30 * hh()));
-      ctx.lineTo(X(s * hw() * 0.90), Y(0.10 * hh()));
-      ctx.stroke();
+scene.add(new THREE.HemisphereLight(0xffffff, 0x4a4238, 0.75));
+const keyLight = new THREE.DirectionalLight(0xfff2e0, 1.35);
+keyLight.position.set(2.2, 2.6, 3.2);
+scene.add(keyLight);
+const fillLight = new THREE.DirectionalLight(0xcfe0ff, 0.35);
+fillLight.position.set(-2.5, 0.6, 2.0);
+scene.add(fillLight);
+
+const fitGroup = new THREE.Group();    // normalization scale/offset
+const shapeGroup = new THREE.Group();  // user width/height/depth + pose
+fitGroup.add(shapeGroup);
+scene.add(fitGroup);
+let headGroup = null;                  // meshes (replaced by live builds)
+let faceMesh = null;                   // mesh receiving morphs
+let faceBase = null;                   // Float32Array copy of base positions
+let faceBox = null;                    // {minX..} for morph zones
+
+const texLoader = new THREE.TextureLoader();
+function srgbTex(url) {
+  const t = texLoader.load(url);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.anisotropy = 4;
+  return t;
+}
+function hairCanvasTexture() {
+  const c = document.createElement('canvas'); c.width = c.height = 256;
+  const g = c.getContext('2d');
+  const img = g.createImageData(256, 256);
+  const rng = (() => { let s = 4101; return () => (s = (s * 16807) % 2147483647) / 2147483647; })();
+  const streak = Array.from({ length: 256 }, () => rng());
+  for (let y = 0; y < 256; y++) for (let x = 0; x < 256; x++) {
+    const t = Math.min(1, Math.max(0, streak[y] * 0.45 + rng() * 0.65 - 0.15));
+    const i = (y * 256 + x) * 4;
+    img.data[i] = 84 + (214 - 84) * t;
+    img.data[i + 1] = 64 + (214 - 64) * t;
+    img.data[i + 2] = 48 + (208 - 48) * t;
+    img.data[i + 3] = 255;
+  }
+  g.putImageData(img, 0, 0);
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  return t;
+}
+const skinMat = new THREE.MeshStandardMaterial({ color: 0xd9a988, roughness: 0.72 });
+const hairMatFile = new THREE.MeshStandardMaterial({ map: srgbTex('assets/reconstructed/hair_texture.png'), roughness: 0.92 });
+const faceMatFile = new THREE.MeshStandardMaterial({ map: srgbTex('assets/reconstructed/texture.jpg'), roughness: 0.68 });
+
+function fitHeight(obj) {
+  const box = new THREE.Box3().setFromObject(obj);
+  const size = box.getSize(new THREE.Vector3());
+  const center = box.getCenter(new THREE.Vector3());
+  const s = 2.05 / Math.max(size.y, 1e-6);
+  fitGroup.scale.setScalar(s);
+  fitGroup.position.set(-center.x * s, -center.y * s, -center.z * s);
+}
+
+function registerFaceMesh(mesh) {
+  faceMesh = mesh;
+  const pos = mesh.geometry.getAttribute('position');
+  faceBase = new Float32Array(pos.array);
+  let minX = 1e9, maxX = -1e9, minY = 1e9, maxY = -1e9, maxZ = -1e9;
+  for (let i = 0; i < faceBase.length; i += 3) {
+    minX = Math.min(minX, faceBase[i]); maxX = Math.max(maxX, faceBase[i]);
+    minY = Math.min(minY, faceBase[i + 1]); maxY = Math.max(maxY, faceBase[i + 1]);
+    maxZ = Math.max(maxZ, faceBase[i + 2]);
+  }
+  faceBox = { minX, maxX, minY, maxY, maxZ, W: maxX - minX, H: maxY - minY, cx: (minX + maxX) / 2 };
+  applyMorphs();
+}
+
+function applyMorphs() {
+  if (!faceMesh || !faceBase || !faceBox) return;
+  const { minY, maxY, maxZ, W, H, cx } = faceBox;
+  const pos = faceMesh.geometry.getAttribute('position');
+  const a = pos.array;
+  const jawTop = minY + 0.34 * H;
+  const mouthY = minY + 0.20 * H;
+  const cornerDX = 0.17 * W, browY = minY + 0.66 * H;
+  const clamp01 = v => Math.min(1, Math.max(0, v));
+  const smooth = t => { t = clamp01(t); return t * t * (3 - 2 * t); };
+  for (let i = 0; i < faceBase.length; i += 3) {
+    const x = faceBase[i], y = faceBase[i + 1], z = faceBase[i + 2];
+    let dx = 0, dy = 0, dz = 0;
+    // jaw: lower face moves down + slightly forward
+    if (P.jaw > 0) {
+      const w = smooth((jawTop - y) / Math.max(jawTop - minY, 1e-6));
+      dy -= P.jaw * 0.045 * H * w;
+      dz += P.jaw * 0.018 * H * w;
     }
+    // smile: gaussian around mouth corners
+    if (P.smile > 0 && z > maxZ - 0.30 * W) {
+      const sgn = x >= cx ? 1 : -1;
+      const cnx = cx + sgn * cornerDX;
+      const d2 = ((x - cnx) / (0.16 * W)) ** 2 + ((y - mouthY) / (0.10 * H)) ** 2;
+      const w = Math.exp(-d2);
+      dx += sgn * P.smile * 0.045 * W * w;
+      dy += P.smile * 0.020 * H * w;
+      dz += P.smile * 0.008 * W * w;
+    }
+    // brow raise: band near brow line, front only
+    if (P.brow > 0) {
+      const wy = Math.exp(-(((y - browY) / (0.10 * H)) ** 2));
+      const wx = clamp01(1 - Math.abs(x - cx) / (0.34 * W));
+      const wz = clamp01((z - (maxZ - 0.35 * W)) / (0.35 * W));
+      dy += P.brow * 0.035 * H * wy * wx * wz;
+    }
+    a[i] = x + dx; a[i + 1] = y + dy; a[i + 2] = z + dz;
+  }
+  pos.needsUpdate = true;
+  faceMesh.geometry.computeVertexNormals();
+}
+
+let spinAngle = 0;
+function applyParams() {
+  shapeGroup.scale.set(P.width, P.height, P.depth);
+  shapeGroup.rotation.x = THREE.MathUtils.degToRad(P.nod);
+  shapeGroup.rotation.y = THREE.MathUtils.degToRad(P.turn) + spinAngle;
+  keyLight.intensity = 1.35 * P.light;
+  applyMorphs();
+}
+
+/* load the prebuilt reconstruction */
+new OBJLoader().load('assets/reconstructed/face.obj', obj => {
+  let largest = null, largestN = -1, faceFound = false;
+  obj.traverse(o => {
+    if (!o.isMesh) return;
+    const name = (o.name || '').toLowerCase();
+    if (name.includes('hair')) o.material = hairMatFile;
+    else if (name.includes('face')) { o.material = faceMatFile; faceFound = true; }
+    else o.material = skinMat;
+    const n = o.geometry.getAttribute('position').count;
+    if (largest === null || n > largestN) { largest = o; largestN = n; }
+    if (name.includes('face')) largest = o;
+  });
+  if (!faceFound && largest) { // single mesh with material groups (face, hair, ears, neck)
+    largest.material = [faceMatFile, hairMatFile, skinMat, skinMat];
+  }
+  headGroup = obj;
+  shapeGroup.add(obj);
+  fitHeight(obj);
+  if (largest) registerFaceMesh(largest);
+  $('loading').style.display = 'none';
+  applyParams();
+  status('Reconstructed head loaded — drag to orbit. Use the camera panel to rebuild from your own angles.');
+}, undefined, err => {
+  console.error(err);
+  $('loading').textContent = 'Could not load assets/reconstructed/face.obj — serve over HTTP (e.g. python3 tools/serve_web.py).';
+  status('OBJ load failed. Serve the folder over HTTP.', true);
+});
+
+/* ---------------- presets / storage / toggles ---------------- */
+$('applyPreset').addEventListener('click', () => {
+  Object.assign(P, DEFAULTS);
+  const pr = PRESETS[$('preset').value];
+  if (pr) Object.assign(P, pr);
+  syncSliders(); applyParams();
+  status('Preset applied.');
+});
+$('reset').addEventListener('click', () => { Object.assign(P, DEFAULTS); syncSliders(); applyParams(); status('Reset to reference likeness.'); });
+$('save').addEventListener('click', () => { localStorage.setItem('face-rigger-web-v2', JSON.stringify(P)); status('Sliders saved in this browser.'); });
+$('load').addEventListener('click', () => {
+  try {
+    const s = JSON.parse(localStorage.getItem('face-rigger-web-v2') || 'null');
+    if (!s) { status('No saved sliders found.', true); return; }
+    Object.assign(P, s); syncSliders(); applyParams(); status('Saved sliders loaded.');
+  } catch (e) { status('Saved data unreadable.', true); }
+});
+$('tgl-wire').addEventListener('change', e => {
+  const v = e.target.checked;
+  if (headGroup) headGroup.traverse(o => { if (o.isMesh && o.material && 'wireframe' in o.material) o.material.wireframe = v; });
+});
+$('tgl-spin').addEventListener('change', () => {});
+
+/* ---------------- resize + render loop ---------------- */
+function resize() {
+  const w = container.clientWidth || 2, h = container.clientHeight || 2;
+  renderer.setSize(w, h);
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+}
+new ResizeObserver(resize).observe(container);
+resize();
+const clock = new THREE.Clock();
+(function loop() {
+  requestAnimationFrame(loop);
+  const dt = clock.getDelta();
+  if ($('tgl-spin').checked) {
+    spinAngle += dt * 0.45;
+    shapeGroup.rotation.y = THREE.MathUtils.degToRad(P.turn) + spinAngle;
+  }
+  controls.update();
+  renderer.render(scene, camera);
+})();
+
+buildSliders();
+applyParams();
+
+/* ================================================================
+   Live camera capture + JS fusion build
+   ================================================================ */
+const video = $('cam');
+let camStream = null, faceMeshSolver = null, solverBusy = false;
+let latestLM = null, latestYaw = null, latestSlot = null;
+const SLOT_LABEL = { front: 'Front', right45: 'Right 45°', left45: 'Left 45°', rightProfile: 'Right profile', leftProfile: 'Left profile' };
+const captures = new Map(); // slot -> {canvas, pts:Float32Array, W, H, yaw}
+
+function slotForRatio(r) {
+  const a = Math.abs(r);
+  if (a < 0.13) return 'front';
+  if (a < 0.60) return r > 0 ? 'right45' : 'left45';
+  return r > 0 ? 'rightProfile' : 'leftProfile';
+}
+function yawRatio(lm) {
+  const eL = lm[468] || lm[33], eR = lm[473] || lm[263], nose = lm[1];
+  const midX = (eL.x + eR.x) / 2;
+  const d = Math.hypot(eR.x - eL.x, eR.y - eL.y) || 1e-6;
+  return (nose.x - midX) / d;
+}
+function refreshSlotChips() {
+  document.querySelectorAll('.slot').forEach(el => {
+    const s = el.dataset.slot;
+    el.classList.toggle('done', captures.has(s));
+    el.classList.toggle('next', !captures.has(s) && s === latestSlot);
+  });
+  $('buildHead').disabled = captures.size === 0;
+  $('clearCaps').disabled = captures.size === 0;
+}
+$('camStart').addEventListener('click', async () => {
+  if (camStream) { // stop
+    camStream.getTracks().forEach(t => t.stop());
+    camStream = null;
+    $('camStart').textContent = 'Start camera';
+    $('capture').disabled = true;
+    $('yawReadout').textContent = 'Camera off.';
+    latestSlot = null; refreshSlotChips();
     return;
   }
-
-  // surgical cap
-  const style = CAP_STYLES[capStyle];
-  ctx.fillStyle = style.base;
-  ctx.fill();
-  ctx.save();
-  pathFromGodot(polyG);
-  ctx.clip();
-  const rng = mulberry(77000 + capStyle * 131);
-  if (style.mode === "comic") {
-    const pal = ["#d8cdae", "#334da8", "#c2342b", "#f2c53d", "#26262c", "#e6e2d8"];
-    for (let i = 0; i < 90; i++) {
-      ctx.fillStyle = pal[(rng() * pal.length) | 0];
-      ctx.fillRect(rng() * 720, CY - 260 + rng() * 300, 14 + rng() * 30, 10 + rng() * 22);
+  try {
+    if (typeof FaceMesh === 'undefined') throw new Error('MediaPipe FaceMesh failed to load (network needed for CDN).');
+    camStream = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 1280 }, height: { ideal: 960 }, facingMode: 'user' }, audio: false });
+    video.srcObject = camStream;
+    await video.play();
+    if (!faceMeshSolver) {
+      faceMeshSolver = new FaceMesh({ locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/${f}` });
+      faceMeshSolver.setOptions({ maxNumFaces: 1, refineLandmarks: true, minDetectionConfidence: 0.5 });
+      faceMeshSolver.onResults(res => {
+        solverBusy = false;
+        const list = res.multiFaceLandmarks;
+        if (list && list[0]) {
+          latestLM = list[0];
+          latestYaw = yawRatio(latestLM);
+          latestSlot = slotForRatio(latestYaw);
+          $('yawReadout').textContent = `Yaw ${latestYaw >= 0 ? '+' : ''}${latestYaw.toFixed(2)} → ${SLOT_LABEL[latestSlot]}`;
+          $('capture').disabled = false;
+        } else {
+          latestLM = null; latestSlot = null;
+          $('yawReadout').textContent = 'No face in frame — look at the camera.';
+          $('capture').disabled = true;
+        }
+        refreshSlotChips();
+      });
     }
-  } else if (style.mode === "bats") {
-    for (let i = 0; i < 46; i++) {
-      ctx.fillStyle = rng() < 0.55 ? "#f7c948" : "#d8d8d2";
-      ctx.beginPath();
-      ctx.ellipse(rng() * 720, CY - 250 + rng() * 280, 5 + rng() * 8, 3 + rng() * 4, rng() * 3, 0, Math.PI * 2);
-      ctx.fill();
-    }
-  } else if (style.mode === "spider") {
-    for (let i = 0; i < 60; i++) {
-      ctx.fillStyle = rng() < 0.6 ? "#c22424" : "#f2c53d";
-      ctx.globalAlpha = 0.75;
-      ctx.beginPath();
-      ctx.ellipse(rng() * 720, CY - 250 + rng() * 280, 4 + rng() * 9, 3 + rng() * 6, rng() * 3, 0, Math.PI * 2);
-      ctx.fill();
-    }
-    ctx.globalAlpha = 1;
-  } else {
-    for (let i = 0; i < 70; i++) {
-      ctx.fillStyle = style.mode === "pirate" ? "#2a3d5c" : "#2e3440";
-      ctx.beginPath();
-      ctx.arc(rng() * 720, CY - 250 + rng() * 280, 2.5 + rng() * 4, 0, Math.PI * 2);
-      ctx.fill();
-    }
-  }
-  ctx.restore();
-  // cap band along the bottom edge
-  ctx.beginPath();
-  const bandY = (u) => 0.50 - 0.06 * u * u + 0.02;
-  for (let i = 0; i <= steps; i++) {
-    const gx = -hw() * 1.03 + (i / steps) * hw() * 2.06;
-    const u = clamp(gx / hw(), -1, 1);
-    const x = X(gx), y = Y(bandY(u));
-    i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
-  }
-  ctx.strokeStyle = style.band;
-  ctx.lineWidth = 26;
-  ctx.lineCap = "round";
-  ctx.stroke();
-}
-
-function drawBeard(outlineGodot, mouthY) {
-  const cov = p("beard_coverage");
-  if (cov <= 0.02) return null;
-  const thresh = (-0.24 - cov * 0.16) * hh();
-  const outer = outlineGodot.filter(([, gy]) => gy < thresh);
-  if (outer.length < 3) return null;
-  const covS = 0.55 + cov * 0.45;
-  const inner = [
-    [-0.34 * covS, mouthY - 0.13 * hh()],
-    [-0.17 * covS, mouthY - 0.16 * hh() - cov * 0.02],
-    [0, mouthY - 0.17 * hh() - cov * 0.04],
-    [0.17 * covS, mouthY - 0.16 * hh() - cov * 0.02],
-    [0.34 * covS, mouthY - 0.13 * hh()],
-  ];
-  const polyG = [...outer, ...inner];
-  const poly = polyG.map(([gx, gy]) => [X(gx), Y(gy)]);
-  pathFromGodot(polyG);
-  ctx.fillStyle = css(lerpC([96, 78, 62], [168, 168, 162], p("beard_grey") * 0.75));
-  ctx.fill();
-  const dark = [82, 66, 52], light = [232, 232, 226];
-  const sampler = Object.assign((rng) => [-0.95 + rng() * 1.9, -1.05 + rng() * 0.75], {
-    draw: (rng) => {
-      const len = 6 + rng() * 9;
-      const t = clamp(rng() * 0.7 + (p("beard_grey") - 0.35) * 0.6 + rng() * 0.25, 0, 1);
-      return { dx: (rng() - 0.5) * 3, dy: len, width: 2.0, color: css(lerpC(dark, light, t), 0.92) };
-    },
-  });
-  ctx.save();
-  pathFromGodot(polyG);
-  ctx.clip();
-  drawStrands(poly, 800, sampler, 9202);
-  ctx.restore();
-  return polyG;
-}
-
-function drawGlasses() {
-  const ex = p("eye_spacing") * 0.62 * hw();
-  const gy = 0.52 * hh() + p("glasses_height") * 0.34;
-  const cxL = X(-ex), cxR = X(ex), cy = Y(gy);
-  const rx = 0.150 * K, ry = 0.132 * K;
-  ctx.strokeStyle = "#141416";
-  ctx.fillStyle = "rgba(255,255,255,0.07)";
-  ctx.lineWidth = 5;
-  for (const [ccx, tilt] of [[cxL, 0.10], [cxR, -0.10]]) {
-    ctx.beginPath();
-    ctx.ellipse(ccx, cy, rx, ry, tilt, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
-  }
-  ctx.beginPath();
-  ctx.moveTo(cxL + rx * 0.85, cy - ry * 0.35);
-  ctx.lineTo(cxR - rx * 0.85, cy - ry * 0.35);
-  ctx.stroke();
-  // temples sweeping up-back over the hair/cap
-  for (const s of [-1, 1]) {
-    ctx.beginPath();
-    ctx.moveTo(X(s * ex) + s * rx * 0.95, cy - ry * 0.4);
-    ctx.lineTo(X(s * ex) + s * rx * 1.25, cy - ry * 1.5);
-    ctx.stroke();
-  }
-}
-
-function frame(dt) {
-  simTime += dt;
-  const t = simTime;
-  K = 168 * (4.3 / Math.max(p("camera_distance"), 0.1));
-
-  // blink
-  blink.timer -= dt;
-  if (blink.timer <= 0 && !blink.on) { blink.on = true; blink.t = 0; blink.timer = 2.2 + Math.random() * 2.8; }
-  if (blink.on) {
-    blink.t += dt / 0.22;
-    if (blink.t >= 1) { blink.on = false; blink.amt = 0; }
-    else blink.amt = Math.sin(blink.t * Math.PI);
-  }
-  look.sx = lerp(look.sx, look.x, clamp(dt * 7, 0, 1));
-  look.sy = lerp(look.sy, look.y, clamp(dt * 7, 0, 1));
-
-  let effMouth = p("mouth_open");
-  let effSmile = p("smile");
-  if (toggles.talk) {
-    const wave = 0.42 + 0.30 * Math.sin(t * 10.5) + 0.22 * Math.sin(t * 23.7 + 1.3) + 0.12 * Math.sin(t * 4.1);
-    effMouth = clamp(wave, 0.02, 1);
-    effSmile = clamp(p("smile") * 0.6, 0, 1);
-  }
-
-  // ---- background
-  const bg = ctx.createLinearGradient(0, 0, 0, 720);
-  bg.addColorStop(0, "#182130");
-  bg.addColorStop(1, "#0c1017");
-  ctx.fillStyle = bg;
-  ctx.fillRect(0, 0, 720, 720);
-
-  const skin = skinRGB();
-  const bob = toggles.idle ? Math.sin(t * 1.35) * 3 : 0;
-
-  // floor shadow
-  ctx.fillStyle = "rgba(0,0,0,0.35)";
-  ctx.beginPath();
-  ctx.ellipse(CX, 700, 210, 26, 0, 0, Math.PI * 2);
-  ctx.fill();
-
-  // neck (behind torso + head)
-  ctx.fillStyle = css(shade(skin, 0.88));
-  ctx.beginPath();
-  ctx.roundRect(CX - 44 * p("neck_thickness"), CY + 130, 88 * p("neck_thickness"), 150, 26);
-  ctx.fill();
-
-  // torso: sage-teal scrubs + white undershirt + silver chain (from the photos)
-  const torsoY = 600 + bob * 0.4;
-  ctx.fillStyle = "#628787";
-  ctx.beginPath();
-  ctx.moveTo(CX - 245, 720);
-  ctx.lineTo(CX - 218, torsoY + 18);
-  ctx.quadraticCurveTo(CX - 150, torsoY - 34, CX - 58, torsoY - 22);
-  ctx.lineTo(CX + 58, torsoY - 22);
-  ctx.quadraticCurveTo(CX + 150, torsoY - 34, CX + 218, torsoY + 18);
-  ctx.lineTo(CX + 245, 720);
-  ctx.closePath();
-  ctx.fill();
-  ctx.fillStyle = "#e9eae6";
-  ctx.beginPath();
-  ctx.moveTo(CX - 36, torsoY - 20);
-  ctx.lineTo(CX + 36, torsoY - 20);
-  ctx.lineTo(CX, torsoY + 58);
-  ctx.closePath();
-  ctx.fill();
-  ctx.strokeStyle = "rgba(210,212,215,0.95)";
-  ctx.lineWidth = 3;
-  ctx.setLineDash([6, 3]);
-  ctx.beginPath();
-  ctx.arc(CX, torsoY - 30, 52, 0.35, Math.PI - 0.35);
-  ctx.stroke();
-  ctx.setLineDash([]);
-
-  // ---- head (transform: roll + yaw squash + pitch squash + bob)
-  let yaw = d2r(p("head_yaw")) + camYawOff;
-  let pitch = d2r(p("head_pitch")) + camPitchOff;
-  let roll = d2r(p("head_roll"));
-  if (toggles.idle) {
-    yaw += Math.sin(t * 0.45) * 0.045 + Math.sin(t * 0.23 + 1.7) * 0.03;
-    pitch += Math.sin(t * 0.8 + 0.6) * 0.022;
-    roll += Math.sin(t * 0.55 + 2.1) * 0.018;
-  }
-  if (toggles.follow) { yaw += look.sx * 0.16; pitch -= look.sy * 0.10; }
-  if (toggles.talk) pitch += Math.sin(t * 10.5) * 0.012;
-  const squashX = clamp(Math.cos(yaw), 0.42, 1);
-  const squashY = 1 - Math.abs(Math.sin(pitch)) * 0.16;
-
-  ctx.save();
-  ctx.translate(CX, CY + bob);
-  ctx.rotate(roll);
-  ctx.scale(squashX, squashY);
-  ctx.translate(-CX, -CY);
-
-  const outline = headOutline();
-  const ex = p("eye_spacing") * 0.62 * hw();
-  const eyeY = 0.10 * hh();
-
-  // ears peek out from behind the head outline
-  const earS = 0.55 + p("ear_size") * 0.75;
-  ctx.fillStyle = css(shade(skin, 0.92));
-  for (const s of [-1, 1]) {
-    ctx.beginPath();
-    ctx.ellipse(X(s * hw() * 0.985), Y(eyeY - 0.10 * hh()), 0.075 * earS * K, 0.155 * earS * K, 0, 0, Math.PI * 2);
-    ctx.fill();
-  }
-
-  // head skin with light from the light-angle slider
-  const la = d2r(p("light_angle"));
-  const lg = ctx.createLinearGradient(CX + Math.sin(la) * 170, CY - 150, CX - Math.sin(la) * 150, CY + 190);
-  lg.addColorStop(0, css(shade(skin, 1.07)));
-  lg.addColorStop(0.55, css(skin));
-  lg.addColorStop(1, css(shade(skin, 0.86)));
-  pathFromGodot(outline);
-  ctx.fillStyle = lg;
-  ctx.fill();
-
-  // ruddy cheeks
-  if (p("skin_ruddiness") > 0.02) {
-    ctx.save();
-    pathFromGodot(outline);
-    ctx.clip();
-    for (const s of [-1, 1]) {
-      const bx = X(s * hw() * 0.50), by = Y(-0.20 * hh());
-      const br = 52 * (0.6 + p("cheek_fullness") * 0.55);
-      const rg = ctx.createRadialGradient(bx, by, 4, bx, by, br);
-      rg.addColorStop(0, `rgba(224,110,92,${(p("skin_ruddiness") * 0.34).toFixed(3)})`);
-      rg.addColorStop(1, "rgba(224,110,92,0)");
-      ctx.fillStyle = rg;
-      ctx.beginPath();
-      ctx.arc(bx, by, br, 0, Math.PI * 2);
-      ctx.fill();
-    }
-    ctx.restore();
-  }
-
-  const mouthY = -0.45 * hh();
-  drawHairOrCap(outline);
-  drawBeard(outline, mouthY);
-
-  // brows
-  const browY = eyeY + 0.135 * hh() + p("brow_height") * 0.075 + p("brow_raise") * 0.05 + blink.amt * 0.012;
-  const browLen = 0.235 * (0.80 + p("brow_thickness") * 0.30);
-  const browColor = css(lerpC([102, 84, 66], [176, 174, 168], p("hair_grey") * 0.55));
-  ctx.strokeStyle = browColor;
-  ctx.lineCap = "round";
-  ctx.lineWidth = (0.030 + p("brow_thickness") * 0.040) * K;
-  for (const s of [-1, 1]) {
-    const slope = p("brow_furrow") * 0.34 - p("brow_raise") * 0.10;
-    const dir = [s, slope];
-    const dl = Math.hypot(dir[0], dir[1]);
-    dir[0] /= dl; dir[1] /= dl;
-    const cgx = s * ex + dir[0] * browLen * 0.22;
-    const cgy = browY;
-    const x1 = X(cgx - dir[0] * browLen * 0.5), y1 = Y(cgy - dir[1] * browLen * 0.5);
-    const x2 = X(cgx + dir[0] * browLen * 0.5), y2 = Y(cgy + dir[1] * browLen * 0.5);
-    ctx.beginPath();
-    ctx.moveTo(x1, y1);
-    ctx.quadraticCurveTo((x1 + x2) / 2, (y1 + y2) / 2 - 4, x2, y2);
-    ctx.stroke();
-  }
-
-  // eyes
-  const openF = clamp(p("eye_opening") * (1 - blink.amt) * (1 - effSmile * 0.16), 0.04, 1.15);
-  for (const s of [-1, 1]) {
-    const ecx = X(s * ex), ecy = Y(eyeY);
-    const ew = 0.1025 * p("eye_size") * K;
-    const eh = ew * 0.82 * openF;
-    ctx.fillStyle = "#f5f3ee";
-    ctx.beginPath();
-    ctx.ellipse(ecx, ecy, ew, Math.max(eh, 1.5), 0, 0, Math.PI * 2);
-    ctx.fill();
-    if (eh > 3) {
-      const ix = ecx + look.sx * ew * 0.30, iy = ecy - look.sy * eh * 0.30;
-      const ir = ew * 0.47;
-      ctx.fillStyle = "#4d6b63";
-      ctx.beginPath(); ctx.arc(ix, iy, ir, 0, Math.PI * 2); ctx.fill();
-      ctx.fillStyle = "#17181a";
-      ctx.beginPath(); ctx.arc(ix, iy, ir * 0.45, 0, Math.PI * 2); ctx.fill();
-      ctx.fillStyle = "rgba(255,255,255,0.9)";
-      ctx.beginPath(); ctx.arc(ix + ir * 0.35, iy - ir * 0.35, ir * 0.16, 0, Math.PI * 2); ctx.fill();
-    }
-    // upper lid crease + smile crinkles
-    ctx.strokeStyle = "rgba(140,96,74,0.55)";
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.ellipse(ecx, ecy, ew * 1.02, Math.max(eh * 1.15, 2), 0, Math.PI * 1.15, Math.PI * 1.85);
-    ctx.stroke();
-    if (effSmile > 0.35 && blink.amt < 0.4) {
-      ctx.strokeStyle = "rgba(150,104,80,0.5)";
-      for (const dy of [-4, 1]) {
-        ctx.beginPath();
-        ctx.moveTo(ecx + s * ew * 1.05, ecy + dy);
-        ctx.lineTo(ecx + s * ew * 1.35, ecy + dy - 2);
-        ctx.stroke();
+    $('camStart').textContent = 'Stop camera';
+    status('Camera live. Turn your head slowly; capture each angle when the readout matches.');
+    (function pump() {
+      if (!camStream) return;
+      if (video.readyState >= 2 && !solverBusy) {
+        solverBusy = true;
+        faceMeshSolver.send({ image: video }).catch(() => { solverBusy = false; });
       }
-    }
-  }
-
-  // nose (head_depth bulges the nose mass toward camera in this 2D mirror)
-  const depthF = 0.78 + p("head_depth") * 0.28;
-  const noseS = p("nose_size") * depthF, noseLen = p("nose_length");
-  const noseW = 0.65 + p("nose_width") * 0.7;
-  const tipY = -0.26 * hh() - noseLen * 0.07;
-  const tip = [X(0), Y(tipY)];
-  ctx.lineCap = "round";
-  ctx.strokeStyle = css(shade(skin, 1.10), 0.65);
-  ctx.lineWidth = 0.105 * noseS * K * 0.9;
-  ctx.beginPath();
-  ctx.moveTo(X(0), Y(0.30 * hh()));
-  ctx.lineTo(tip[0], tip[1] - 4);
-  ctx.stroke();
-  ctx.strokeStyle = "rgba(150,96,70,0.35)";
-  ctx.lineWidth = 0.07 * noseS * K;
-  ctx.beginPath();
-  ctx.moveTo(X(0.10 * noseS), Y(0.26 * hh()));
-  ctx.lineTo(X(0.11 * noseS), tip[1] + 2);
-  ctx.stroke();
-  // tip + base mass
-  ctx.fillStyle = css(shade(skin, 1.04));
-  ctx.beginPath();
-  ctx.ellipse(tip[0], tip[1], 0.128 * noseS * K, 0.108 * noseS * K, 0, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.beginPath();
-  ctx.ellipse(tip[0], tip[1] + 0.05 * noseS * K, 0.185 * noseW * noseS * K, 0.085 * noseS * K, 0, 0, Math.PI * 2);
-  ctx.fill();
-  // nostrils
-  ctx.fillStyle = "#3a241c";
-  for (const s of [-1, 1]) {
-    ctx.beginPath();
-    ctx.ellipse(X(s * 0.068 * noseW * noseS), Y(tipY - 0.078), 0.034 * noseS * K, 0.022 * noseS * K, 0, 0, Math.PI * 2);
-    ctx.fill();
-  }
-
-  // mouth
-  const cornerX = 0.195 * hw() * (0.88 + effSmile * 0.22);
-  const mcx = CX, mcy = Y(mouthY);
-  const cornerL = [X(-cornerX), Y(mouthY + effSmile * 0.04)];
-  const cornerR = [X(cornerX), Y(mouthY + effSmile * 0.04)];
-  const lipColor = "#a55f4d";
-  if (effMouth < 0.08) {
-    ctx.strokeStyle = lipColor;
-    ctx.lineWidth = 3.5 + p("lip_fullness") * 6;
-    ctx.lineCap = "round";
-    ctx.beginPath();
-    ctx.moveTo(cornerL[0], cornerL[1]);
-    ctx.quadraticCurveTo(mcx, Y(mouthY - 0.020 - effSmile * 0.055), cornerR[0], cornerR[1]);
-    ctx.stroke();
-    // gentle lower-lip highlight
-    ctx.strokeStyle = "rgba(190,120,100,0.55)";
-    ctx.lineWidth = 2 + p("lip_fullness") * 3;
-    ctx.beginPath();
-    ctx.moveTo(X(-cornerX * 0.6), Y(mouthY - 0.045 - effMouth * 0.03));
-    ctx.quadraticCurveTo(mcx, Y(mouthY - 0.070), X(cornerX * 0.6), Y(mouthY - 0.045 - effMouth * 0.03));
-    ctx.stroke();
-  } else {
-    const rx = cornerX * K * 0.88, ry = (0.018 + effMouth * 0.105) * K;
-    ctx.save();
-    ctx.beginPath();
-    ctx.ellipse(mcx, mcy, rx, ry, 0, 0, Math.PI * 2);
-    ctx.fillStyle = "#4d1c18";
-    ctx.fill();
-    ctx.clip();
-    ctx.fillStyle = "#f7f2e8";
-    ctx.fillRect(mcx - rx, mcy - ry, rx * 2, ry * 0.85);
-    ctx.fillStyle = "#c96a66";
-    ctx.beginPath();
-    ctx.ellipse(mcx, mcy + ry * 0.85, rx * 0.62, ry * 0.5, 0, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.restore();
-    ctx.strokeStyle = lipColor;
-    ctx.lineWidth = 2.5 + p("lip_fullness") * 5;
-    ctx.beginPath();
-    ctx.ellipse(mcx, mcy, rx, ry, 0, 0, Math.PI * 2);
-    ctx.stroke();
-  }
-  if (effSmile > 0.3) {
-    ctx.fillStyle = "rgba(150,96,74,0.5)";
-    for (const cpt of [cornerL, cornerR]) {
-      ctx.beginPath();
-      ctx.arc(cpt[0], cpt[1], 2.6, 0, Math.PI * 2);
-      ctx.fill();
-    }
-  }
-
-  // moustache (drooping ends, greyer than the hair — as in the photos)
-  const mo = p("moustache_size");
-  if (mo > 0.02 && (p("beard_coverage") > 0.02 || mo > 0.35)) {
-    const base = lerpC([92, 74, 58], [216, 216, 210], p("beard_grey"));
-    ctx.lineCap = "round";
-    for (const s of [-1, 1]) {
-      const sx0 = X(s * 0.028), sy0 = Y(mouthY + 0.052);
-      const ex2 = X(s * cornerX * 0.95), ey2 = Y(mouthY - 0.040 - mo * 0.025);
-      const cxp = X(s * cornerX * 0.45), cyp = Y(mouthY + 0.030);
-      ctx.strokeStyle = css(base);
-      ctx.lineWidth = 3 + mo * 9;
-      ctx.beginPath();
-      ctx.moveTo(sx0, sy0);
-      ctx.quadraticCurveTo(cxp, cyp, ex2, ey2);
-      ctx.stroke();
-      ctx.strokeStyle = css(lerpC(base, [240, 240, 236], 0.45), 0.75);
-      ctx.lineWidth = 1.4 + mo * 2.5;
-      ctx.beginPath();
-      ctx.moveTo(sx0, sy0 - 2);
-      ctx.quadraticCurveTo(cxp, cyp - 2, ex2, ey2 - 1);
-      ctx.stroke();
-    }
-  }
-
-  if (toggles.glasses) drawGlasses();
-  ctx.restore();
-}
-
-// ---------------------------------------------------------------- input
-cv.addEventListener("pointerdown", (e) => {
-  dragging = true;
-  lastPX = e.clientX; lastPY = e.clientY;
-  cv.setPointerCapture(e.pointerId);
-});
-cv.addEventListener("pointermove", (e) => {
-  const r = cv.getBoundingClientRect();
-  look.x = clamp(((e.clientX - r.left) / r.width) * 2 - 1, -1, 1);
-  look.y = clamp(1 - ((e.clientY - r.top) / r.height) * 2, -1, 1);
-  if (!dragging) return;
-  const dx = e.clientX - lastPX, dy = e.clientY - lastPY;
-  lastPX = e.clientX; lastPY = e.clientY;
-  if (!toggles.follow) {
-    camYawOff = clamp(camYawOff - dx * 0.005, -1.2, 1.2);
-    camPitchOff = clamp(camPitchOff + dy * 0.004, -0.6, 0.6);
+      requestAnimationFrame(pump);
+    })();
+  } catch (e) {
+    console.error(e);
+    status('Camera error: ' + e.message, true);
   }
 });
-const endDrag = () => { dragging = false; };
-cv.addEventListener("pointerup", endDrag);
-cv.addEventListener("pointercancel", endDrag);
-cv.addEventListener("wheel", (e) => {
-  e.preventDefault();
-  setParam("camera_distance", clamp(p("camera_distance") + Math.sign(e.deltaY) * 0.25, 3, 7));
-}, { passive: false });
+$('capture').addEventListener('click', () => {
+  if (!latestLM || !latestSlot || !video.videoWidth) return;
+  const W = video.videoWidth, H = video.videoHeight;
+  const c = document.createElement('canvas');
+  c.width = W; c.height = H;
+  c.getContext('2d').drawImage(video, 0, 0);
+  const pts = new Float32Array(478 * 3);
+  for (let i = 0; i < 478 && i < latestLM.length; i++) {
+    pts[i * 3] = latestLM[i].x * W;
+    pts[i * 3 + 1] = latestLM[i].y * H;
+    pts[i * 3 + 2] = latestLM[i].z * W;
+  }
+  captures.set(latestSlot, { canvas: c, pts, W, H, yaw: latestYaw });
+  refreshSlotChips();
+  const have = [...captures.keys()].map(s => SLOT_LABEL[s]).join(', ');
+  status(`Captured ${SLOT_LABEL[latestSlot]}. Angles so far: ${have}. ${captures.size >= 3 ? 'You can build now — profiles add accuracy.' : 'Capture at least front + both 45° views.'}`);
+});
+$('clearCaps').addEventListener('click', () => { captures.clear(); refreshSlotChips(); status('Captures cleared.'); });
 
-// ---------------------------------------------------------------- main loop
-bindUI();
-syncUI();
-let lastTs = performance.now();
-function loop(ts) {
-  const dt = clamp((ts - lastTs) / 1000, 0, 0.05);
-  lastTs = ts;
-  frame(dt);
-  requestAnimationFrame(loop);
+/* ----- small numeric helpers ----- */
+const percentile = (arr, q) => {
+  const s = Float32Array.from(arr).sort();
+  return s[Math.min(s.length - 1, Math.max(0, Math.floor((q / 100) * s.length)))];
+};
+function solve3(A, b) { // A: 3x3 (array of 9, row-major), b: 3
+  let m = A.slice(), x = b.slice();
+  for (let c = 0; c < 3; c++) {
+    let piv = c;
+    for (let r = c + 1; r < 3; r++) if (Math.abs(m[r * 3 + c]) > Math.abs(m[piv * 3 + c])) piv = r;
+    if (Math.abs(m[piv * 3 + c]) < 1e-12) return null;
+    if (piv !== c) {
+      for (let k = 0; k < 3; k++) { const t = m[c * 3 + k]; m[c * 3 + k] = m[piv * 3 + k]; m[piv * 3 + k] = t; }
+      const t = x[c]; x[c] = x[piv]; x[piv] = t;
+    }
+    for (let r = c + 1; r < 3; r++) {
+      const f = m[r * 3 + c] / m[c * 3 + c];
+      for (let k = c; k < 3; k++) m[r * 3 + k] -= f * m[c * 3 + k];
+      x[r] -= f * x[c];
+    }
+  }
+  const out = [0, 0, 0];
+  for (let r = 2; r >= 0; r--) {
+    let s = x[r];
+    for (let k = r + 1; k < 3; k++) s -= m[r * 3 + k] * out[k];
+    out[r] = s / m[r * 3 + r];
+  }
+  return out;
 }
-requestAnimationFrame(loop);
+function affine2D(src, dst, mask) { // src,dst: Float32Array 478*3 (use xy); returns {M:[a,b,c,d], t:[tx,ty]}
+  // normal equations for [x y 1] -> two outputs
+  let AtA = new Array(9).fill(0), AtBx = [0, 0, 0], AtBy = [0, 0, 0];
+  for (let i = 0; i < 478; i++) {
+    if (mask && !mask[i]) continue;
+    const x = src[i * 3], y = src[i * 3 + 1], one = 1;
+    const row = [x, y, one];
+    for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) AtA[r * 3 + c] += row[r] * row[c];
+    AtBx[0] += x * dst[i * 3]; AtBx[1] += y * dst[i * 3]; AtBx[2] += dst[i * 3];
+    AtBy[0] += x * dst[i * 3 + 1]; AtBy[1] += y * dst[i * 3 + 1]; AtBy[2] += dst[i * 3 + 1];
+  }
+  const sx = solve3(AtA, AtBx), sy = solve3(AtA, AtBy);
+  if (!sx || !sy) return null;
+  return { ax: sx[0], bx: sx[1], tx: sx[2], ay: sy[0], by: sy[1], ty: sy[2] };
+}
+function linFit(xs, ys, mask) { // y ~ a x + b
+  let n = 0, sx = 0, sy = 0, sxx = 0, sxy = 0;
+  for (let i = 0; i < xs.length; i++) {
+    if (mask && !mask[i]) continue;
+    n++; sx += xs[i]; sy += ys[i]; sxx += xs[i] * xs[i]; sxy += xs[i] * ys[i];
+  }
+  const den = n * sxx - sx * sx;
+  if (Math.abs(den) < 1e-12 || n < 3) return [1, 0];
+  const a = (n * sxy - sx * sy) / den;
+  return [a, (sy - a * sx) / n];
+}
+
+/* ----- completion geometry (fused space: x right, y DOWN, z away from camera) ----- */
+function ellipsoidGeo(cx, cy, cz, rx, ry, rz, seg = 24, rings = 16) {
+  const verts = [], uvs = [], idx = [];
+  for (let r = 0; r <= rings; r++) {
+    const phi = -Math.PI / 2 + Math.PI * (r / rings); // -90..90 (y axis/down-space)
+    for (let s = 0; s <= seg; s++) {
+      const th = (s / seg) * Math.PI * 2;
+      verts.push(cx + rx * Math.cos(phi) * Math.cos(th), cy + ry * Math.sin(phi), cz + rz * Math.cos(phi) * Math.sin(th));
+      uvs.push(s / seg, r / rings);
+    }
+  }
+  const W = seg + 1;
+  for (let r = 0; r < rings; r++) for (let s = 0; s < seg; s++) {
+    const a = r * W + s, b = a + 1, c = a + W, d = c + 1;
+    idx.push(a, c, b, b, c, d);
+  }
+  return { verts, uvs, idx };
+}
+function cylinderGeo(cx, cz, r, yTop, yBot, seg = 20) { // fused space, y down: yTop < yBot
+  const verts = [], uvs = [], idx = [];
+  for (let s = 0; s <= seg; s++) {
+    const th = (s / seg) * Math.PI * 2;
+    verts.push(cx + r * Math.cos(th), yTop, cz + r * Math.sin(th)); uvs.push(s / seg, 0);
+    verts.push(cx + r * Math.cos(th), yBot, cz + r * Math.sin(th)); uvs.push(s / seg, 1);
+  }
+  for (let s = 0; s < seg; s++) {
+    const a = s * 2, b = a + 1, c = a + 2, d = a + 3;
+    idx.push(a, b, c, b, d, c);
+  }
+  return { verts, uvs, idx };
+}
+function meshFromFused(geo, mat) {
+  const pos = new Float32Array(geo.verts.length);
+  for (let i = 0; i < geo.verts.length; i += 3) {
+    pos[i] = geo.verts[i]; pos[i + 1] = -geo.verts[i + 1]; pos[i + 2] = -geo.verts[i + 2];
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  if (geo.uvs) g.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(geo.uvs), 2));
+  if (geo.idx) g.setIndex(geo.idx);
+  g.computeVertexNormals();
+  return new THREE.Mesh(g, mat);
+}
+
+/* ----- the build ----- */
+$('buildHead').addEventListener('click', () => {
+  try { buildHead(); }
+  catch (e) { console.error(e); status('Build failed: ' + e.message, true); }
+});
+
+function buildHead() {
+  if (typeof d3 === 'undefined' || !d3.Delaunay) throw new Error('d3-delaunay failed to load (CDN).');
+  const views = [...captures.entries()].map(([slot, v]) => ({ slot, ...v }));
+  let ref = views.find(v => v.slot === 'front') || views.reduce((a, b) => Math.abs(b.yaw) < Math.abs(a.yaw) ? b : a);
+  const N = 478;
+  const refPts = ref.pts;
+  const refFaceW = percentile(Array.from({ length: N }, (_, i) => refPts[i * 3]), 98) - percentile(Array.from({ length: N }, (_, i) => refPts[i * 3]), 2);
+
+  // triangulation on reference 2D
+  const xy = Array.from({ length: N }, (_, i) => [refPts[i * 3], refPts[i * 3 + 1]]);
+  const del = d3.Delaunay.from(xy);
+  let tris = [];
+  const dt = del.triangles;
+  for (let i = 0; i < dt.length; i += 3) tris.push([dt[i], dt[i + 1], dt[i + 2]]);
+  const e2 = t => Math.max(
+    Math.hypot(refPts[t[0] * 3] - refPts[t[1] * 3], refPts[t[0] * 3 + 1] - refPts[t[1] * 3 + 1]),
+    Math.hypot(refPts[t[1] * 3] - refPts[t[2] * 3], refPts[t[1] * 3 + 1] - refPts[t[2] * 3 + 1]),
+    Math.hypot(refPts[t[2] * 3] - refPts[t[0] * 3], refPts[t[2] * 3 + 1] - refPts[t[0] * 3 + 1]));
+  const edgeThresh = percentile(tris.map(e2), 100) * 1.3;
+  tris = tris.filter(t => e2(t) < edgeThresh);
+  // orientation: nose triangle normal should point away from centroid (outward)
+  const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+  const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  const P3 = i => [refPts[i * 3], refPts[i * 3 + 1], refPts[i * 3 + 2]];
+  let bestT = null, bestD = 1e18;
+  for (const t of tris) {
+    const c = [0, 1, 2].reduce((acc, k) => { const p = P3(t[k]); return [acc[0] + p[0] / 3, acc[1] + p[1] / 3, acc[2] + p[2] / 3]; }, [0, 0, 0]);
+    const d = Math.hypot(c[0] - refPts[3], c[1] - refPts[4], c[2] - refPts[5]);
+    if (d < bestD) { bestD = d; bestT = t; }
+  }
+  const cen = [0, 0, 0];
+  for (let i = 0; i < N; i++) { cen[0] += refPts[i * 3] / N; cen[1] += refPts[i * 3 + 1] / N; cen[2] += refPts[i * 3 + 2] / N; }
+  const tn = cross(sub(P3(bestT[1]), P3(bestT[0])), sub(P3(bestT[2]), P3(bestT[0])));
+  const out = sub(P3(1), cen);
+  if (tn[0] * out[0] + tn[1] * out[1] + tn[2] * out[2] < 0) tris = tris.map(t => [t[0], t[2], t[1]]);
+  // orphan repair
+  const used = new Set(); tris.forEach(t => t.forEach(v => used.add(v)));
+  const allTris = tris.slice();
+  for (let v = 0; v < N; v++) {
+    if (used.has(v)) continue;
+    const cands = allTris.filter(t => t.includes(v));
+    if (cands.length) { const b = cands.reduce((x, y) => e2(x) < e2(y) ? x : y); tris.push(b); b.forEach(u => used.add(u)); }
+  }
+  // reference vertex normals
+  const normals = new Float32Array(N * 3);
+  for (const t of tris) {
+    const n = cross(sub(P3(t[1]), P3(t[0])), sub(P3(t[2]), P3(t[0])));
+    for (const k of t) { normals[k * 3] += n[0]; normals[k * 3 + 1] += n[1]; normals[k * 3 + 2] += n[2]; }
+  }
+  for (let i = 0; i < N * 3; i += 3) {
+    const l = Math.hypot(normals[i], normals[i + 1], normals[i + 2]) || 1;
+    // face outward = toward camera is -z in this frame; normalize as-is
+    normals[i] /= l; normals[i + 1] /= l; normals[i + 2] /= l;
+  }
+
+  // fuse views
+  const fused = new Float32Array(refPts.map(v => v * 0.6));
+  const wsum = new Float32Array(N).fill(0.6);
+  const refW = new Float32Array(N).fill(0.6);
+  const viewWeights = new Map();
+  const zlo = percentile(Array.from({ length: N }, (_, i) => refPts[i * 3 + 2]), 0.5);
+  const zhi = percentile(Array.from({ length: N }, (_, i) => refPts[i * 3 + 2]), 99.5);
+  for (const view of views) {
+    if (view === ref) { viewWeights.set(view, refW); continue; }
+    const src = view.pts;
+    let mask = new Array(N).fill(true);
+    let aligned = new Float32Array(src);
+    let residuals = new Float32Array(N);
+    for (let iter = 0; iter < 3; iter++) {
+      const A = affine2D(src, refPts, mask);
+      if (!A) break;
+      const za = linFit(Array.from({ length: N }, (_, i) => src[i * 3 + 2]), Array.from({ length: N }, (_, i) => refPts[i * 3 + 2]), mask);
+      aligned = new Float32Array(N * 3);
+      for (let i = 0; i < N; i++) {
+        aligned[i * 3] = A.ax * src[i * 3] + A.bx * src[i * 3 + 1] + A.tx;
+        aligned[i * 3 + 1] = A.ay * src[i * 3] + A.by * src[i * 3 + 1] + A.ty;
+        let z = za[0] * src[i * 3 + 2] + za[1];
+        z = Math.min(zhi + 0.25 * refFaceW, Math.max(zlo - 0.25 * refFaceW, z));
+        aligned[i * 3 + 2] = z;
+        residuals[i] = Math.hypot(aligned[i * 3] - refPts[i * 3], aligned[i * 3 + 1] - refPts[i * 3 + 1], aligned[i * 3 + 2] - refPts[i * 3 + 2]);
+      }
+      const thr = percentile(residuals, 78);
+      const nm = Array.from(residuals, r => r <= thr);
+      if (nm.filter(Boolean).length < 60 || nm.every((v, i) => v === mask[i])) { mask = nm; break; }
+      mask = nm;
+    }
+    const yawR = Math.max(-1.75, Math.min(1.75, view.yaw * 1.75));
+    const toCam = [Math.sin(yawR), 0, -Math.cos(yawR)];
+    const sigma = Math.max(percentile(residuals, 70), 1e-6);
+    const w = new Float32Array(N);
+    for (let i = 0; i < N; i++) {
+      const fn = normals[i * 3] * toCam[0] + normals[i * 3 + 2] * toCam[2];
+      const facing = Math.max(0, Math.min(1, fn));
+      let wi = (Math.pow(facing, 1.5) + 0.05) * Math.exp(-(residuals[i] ** 2) / (2 * (2 * sigma) ** 2));
+      const dRef = Math.hypot(aligned[i * 3] - refPts[i * 3], aligned[i * 3 + 1] - refPts[i * 3 + 1], aligned[i * 3 + 2] - refPts[i * 3 + 2]);
+      if (dRef > 0.28 * refFaceW) wi = 0;
+      w[i] = wi;
+      fused[i * 3] += aligned[i * 3] * wi;
+      fused[i * 3 + 1] += aligned[i * 3 + 1] * wi;
+      fused[i * 3 + 2] += aligned[i * 3 + 2] * wi;
+      wsum[i] += wi;
+    }
+    viewWeights.set(view, w);
+  }
+  for (let i = 0; i < N * 3; i++) fused[i] /= wsum[Math.floor(i / 3)];
+  // centre at nose
+  const nc = [fused[3], fused[4], fused[5]];
+  for (let i = 0; i < N; i++) { fused[i * 3] -= nc[0]; fused[i * 3 + 1] -= nc[1]; fused[i * 3 + 2] -= nc[2]; }
+  const fw = percentile(Array.from({ length: N }, (_, i) => fused[i * 3]), 98) - percentile(Array.from({ length: N }, (_, i) => fused[i * 3]), 2);
+
+  // 2 Laplacian smoothing iterations
+  const adj = Array.from({ length: N }, () => new Set());
+  tris.forEach(t => { adj[t[0]].add(t[1]); adj[t[0]].add(t[2]); adj[t[1]].add(t[0]); adj[t[1]].add(t[2]); adj[t[2]].add(t[0]); adj[t[2]].add(t[1]); });
+  for (let it = 0; it < 2; it++) {
+    const src = Float32Array.from(fused);
+    for (let i = 0; i < N; i++) {
+      if (!adj[i].size) continue;
+      let mx = 0, my = 0, mz = 0;
+      for (const j of adj[i]) { mx += src[j * 3]; my += src[j * 3 + 1]; mz += src[j * 3 + 2]; }
+      mx /= adj[i].size; my /= adj[i].size; mz /= adj[i].size;
+      fused[i * 3] = src[i * 3] + 0.35 * (mx - src[i * 3]);
+      fused[i * 3 + 1] = src[i * 3 + 1] + 0.35 * (my - src[i * 3 + 1]);
+      fused[i * 3 + 2] = src[i * 3 + 2] + 0.35 * (mz - src[i * 3 + 2]);
+    }
+  }
+  // boundary-ring xy from reference (silhouette fidelity)
+  {
+    const refC = new Float32Array(N * 3);
+    for (let i = 0; i < N; i++) {
+      refC[i * 3] = refPts[i * 3] - refPts[3];
+      refC[i * 3 + 1] = refPts[i * 3 + 1] - refPts[4];
+      refC[i * 3 + 2] = refPts[i * 3 + 2] - refPts[5];
+    }
+    const rx = Math.max((percentile(Array.from({ length: N }, (_, i) => fused[i * 3]), 98) - percentile(Array.from({ length: N }, (_, i) => fused[i * 3]), 2)) / 2, 1e-6);
+    const ry = Math.max((percentile(Array.from({ length: N }, (_, i) => fused[i * 3 + 1]), 99) - percentile(Array.from({ length: N }, (_, i) => fused[i * 3 + 1]), 1)) / 2, 1e-6);
+    for (let i = 0; i < N; i++) {
+      const e = Math.hypot(fused[i * 3] / rx, fused[i * 3 + 1] / ry);
+      const w = Math.pow(Math.min(1, Math.max(0, (e - 0.55) / 0.45)), 1.5) * 0.9;
+      fused[i * 3] = (1 - w) * fused[i * 3] + w * refC[i * 3];
+      fused[i * 3 + 1] = (1 - w) * fused[i * 3 + 1] + w * refC[i * 3 + 1];
+    }
+  }
+  // front-spike filter
+  const noseZ = fused[5];
+  tris = tris.filter(t => t.every(k => fused[k * 3 + 2] > noseZ - 0.12 * fw));
+
+  // texture atlas
+  const n = views.length;
+  const cols = Math.ceil(Math.sqrt(n)), rows = Math.ceil(n / cols);
+  const cell = 768, gut = 20, AW = cols * cell, AH = rows * cell;
+  const atlas = document.createElement('canvas'); atlas.width = AW; atlas.height = AH;
+  const actx = atlas.getContext('2d');
+  actx.fillStyle = '#181818'; actx.fillRect(0, 0, AW, AH);
+  const choice = new Int32Array(N), bestW = new Float32Array(N).fill(-1);
+  views.forEach((view, vi) => {
+    const w = viewWeights.get(view);
+    for (let i = 0; i < N; i++) {
+      const sc = w[i] * (view === ref ? 1.35 : 1.0);
+      if (sc > bestW[i]) { bestW[i] = sc; choice[i] = vi; }
+    }
+    const cx0 = (vi % cols) * cell, cy0 = Math.floor(vi / cols) * cell;
+    const S = cell + 2 * gut;
+    // cover-fit draw
+    const iw = view.canvas.width, ih = view.canvas.height;
+    const scale = Math.max(S / iw, S / ih);
+    const dw = iw * scale, dh = ih * scale;
+    view._ox = cx0 - gut + (S - dw) / 2;
+    view._oy = cy0 - gut + (S - dh) / 2;
+    view._dw = dw; view._dh = dh;
+    actx.save();
+    actx.beginPath(); actx.rect(cx0, cy0, cell, cell); actx.clip();
+    actx.drawImage(view.canvas, view._ox, view._oy, dw, dh);
+    actx.restore();
+  });
+  // per-face duplicated vertices with single-view UVs
+  const posArr = new Float32Array(tris.length * 9);
+  const uvArr = new Float32Array(tris.length * 6);
+  tris.forEach((t, ti) => {
+    const votes = {};
+    for (const k of t) votes[choice[k]] = (votes[choice[k]] || 0) + bestW[k];
+    const vi = parseInt(Object.keys(votes).reduce((a, b) => votes[a] >= votes[b] ? a : b));
+    const view = views[vi];
+    t.forEach((k, ci) => {
+      const o = (ti * 3 + ci) * 3;
+      posArr[o] = fused[k * 3]; posArr[o + 1] = -fused[k * 3 + 1]; posArr[o + 2] = -fused[k * 3 + 2];
+      const nx = view.pts[k * 3] / view.W, ny = view.pts[k * 3 + 1] / view.H;
+      const uo = (ti * 3 + ci) * 2;
+      uvArr[uo] = (view._ox + nx * view._dw) / AW;
+      uvArr[uo + 1] = 1 - (view._oy + ny * view._dh) / AH;
+    });
+  });
+  const faceGeo = new THREE.BufferGeometry();
+  faceGeo.setAttribute('position', new THREE.BufferAttribute(posArr, 3));
+  faceGeo.setAttribute('uv', new THREE.BufferAttribute(uvArr, 2));
+  faceGeo.computeVertexNormals();
+  const atlasTex = new THREE.CanvasTexture(atlas);
+  atlasTex.colorSpace = THREE.SRGBColorSpace; atlasTex.anisotropy = 4;
+  const faceMeshNew = new THREE.Mesh(faceGeo, new THREE.MeshStandardMaterial({ map: atlasTex, roughness: 0.68 }));
+
+  // completion geometry (same proportions as the offline pipeline)
+  const xs = Array.from({ length: N }, (_, i) => fused[i * 3]);
+  const ys = Array.from({ length: N }, (_, i) => fused[i * 3 + 1]);
+  const zs = Array.from({ length: N }, (_, i) => fused[i * 3 + 2]);
+  const topY = percentile(ys, 1), chinY = percentile(ys, 99);
+  const xLo = percentile(xs, 1), xHi = percentile(xs, 99), zFront = percentile(zs, 2);
+  const faceH = chinY - topY;
+  const hairR = [(xHi - xLo) / 2 * 1.04, faceH * 0.54, fw * 0.36];
+  const hairC = [(xLo + xHi) / 2, topY - fw * 0.14 + hairR[1], zFront + fw * 0.30 + hairR[2]];
+  const hairMesh = meshFromFused(ellipsoidGeo(hairC[0], hairC[1], hairC[2], hairR[0], hairR[1], hairR[2], 24, 16),
+    new THREE.MeshStandardMaterial({ map: hairCanvasTexture(), roughness: 0.92 }));
+  const group = new THREE.Group();
+  group.add(faceMeshNew, hairMesh);
+  for (const lm of [234, 454]) {
+    const cx = fused[lm * 3], cy = fused[lm * 3 + 1], cz = fused[lm * 3 + 2];
+    const sgn = cx >= 0 ? 1 : -1;
+    group.add(meshFromFused(ellipsoidGeo(cx + sgn * fw * 0.015, cy, cz, fw * 0.045, fw * 0.095, fw * 0.055, 16, 12), skinMat));
+  }
+  group.add(meshFromFused(cylinderGeo(fused[152 * 3], fused[152 * 3 + 2] + fw * 0.06, fw * 0.17, chinY - fw * 0.02, chinY + fw * 0.30, 20), skinMat));
+
+  // swap in
+  if (headGroup) {
+    shapeGroup.remove(headGroup);
+    headGroup.traverse(o => { if (o.geometry) o.geometry.dispose(); });
+  }
+  headGroup = group;
+  shapeGroup.add(group);
+  fitHeight(group);
+  registerFaceMesh(faceMeshNew);
+  applyParams();
+  status(`Built a new head from ${views.length} angle(s): ${views.map(v => SLOT_LABEL[v.slot]).join(', ')}. Drag to inspect; capture both profiles for the sharpest sides.`);
+}
+refreshSlotChips();

@@ -1,0 +1,616 @@
+#!/usr/bin/env python3
+"""Reconstruct a textured 3D face mesh from photos taken at several angles.
+
+This is the offline, photographic counterpart of the browser camera capture:
+MediaPipe Face Mesh estimates 478 3D landmarks per photo, the views are
+aligned to the most frontal photo (Umeyama similarity + outlier trimming),
+fused into one landmark set (visibility-weighted, so side views shape the
+sides of the face), triangulated, and textured by blending the source
+photos into an atlas (each vertex takes its texture from the view that was
+most front-facing for that surface point). A hair shell, ears and neck are
+fitted to complete the head.
+
+Angles needed
+-------------
+* Minimum: 3 views — front + ~45 degrees each way.
+* Recommended: 5 views — front, both 3/4 views, both profiles.
+* Optional extras: slight up/down tilts.
+The back of the head is never captured this way (same as a Face ID scan);
+it is inferred with the hair shell.
+
+Usage
+-----
+    pip install "mediapipe==0.10.21" opencv-python-headless==4.10.0.84 pillow numpy scipy
+    python3 tools/reconstruct_from_photos.py front.jpg left45.jpg right45.jpg ... \
+        --out assets/reconstructed
+
+With no images it defaults to the portraits in assets/reference/.
+
+Outputs (in --out): face.obj / face.mtl / texture.png (face atlas),
+hair_texture.png, topology.json (landmark triangles, reused by the web
+live-capture mode), report.json (per-view yaw + which angle slots are
+still missing).
+"""
+import argparse
+import glob
+import json
+import os
+import sys
+
+import numpy as np
+from PIL import Image, ImageOps
+
+NUM_LANDMARKS = 478
+
+
+# ------------------------------------------------------------------ utils
+
+def load_rgb(path):
+    img = ImageOps.exif_transpose(Image.open(path)).convert("RGB")
+    return img
+
+
+def yaw_ratio(lm):
+    """Nose offset from the eye midpoint, normalised by eye distance.
+
+    ~0 front, growing positive/negative as the head turns either way.
+    """
+    def pt(i):
+        return np.array([lm[i].x, lm[i].y])
+    eye_l = (pt(33) + pt(133)) / 2
+    eye_r = (pt(362) + pt(263)) / 2
+    mid = (eye_l + eye_r) / 2
+    dist = np.linalg.norm(eye_r - eye_l) + 1e-9
+    return float((pt(1)[0] - mid[0]) / dist)
+
+
+def angle_slot(ratio):
+    a = abs(ratio)
+    if a < 0.18:
+        return "front"
+    if a < 0.48:
+        return "right45" if ratio > 0 else "left45"
+    return "rightProfile" if ratio > 0 else "leftProfile"
+
+
+def affine_align(src_xy, dst_xy):
+    """Least-squares 2D affine (can un-compress a turned head's X axis)."""
+    A = np.hstack([src_xy, np.ones((len(src_xy), 1))])
+    sol, *_ = np.linalg.lstsq(A, dst_xy, rcond=None)
+    return sol[:2].T, sol[2]
+
+
+def umeyama(src, dst):
+    """Similarity transform mapping src -> dst. Returns (scale, R, t)."""
+    ms = src.mean(axis=0)
+    md = dst.mean(axis=0)
+    X = src - ms
+    Y = dst - md
+    cov = (Y.T @ X) / len(src)
+    U, D, Vt = np.linalg.svd(cov)
+    S = np.eye(3)
+    if np.linalg.det(U) * np.linalg.det(Vt.T) < 0:
+        S[-1, -1] = -1
+    R = U @ S @ Vt
+    var_src = np.mean(np.sum(X ** 2, axis=1))
+    scale = float(np.trace(np.diag(D) @ S) / max(var_src, 1e-12))
+    t = md - scale * (R @ ms)
+    return scale, R, t
+
+
+def apply_transform(pts, scale, R, t):
+    return (scale * (R @ pts.T).T) + t
+
+
+def circumcircle_contains(a, b, c, p):
+    ax, ay = a; bx, by = b; cx, cy = c
+    d = 2 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - bx))
+    if abs(d) < 1e-12:
+        return False
+    ux = ((ax * ax + ay * ay) * (by - cy) + (bx * bx + by * by) * (cy - ay)
+          + (cx * cx + cy * cy) * (ay - bx)) / d
+    uy = ((ax * ax + ay * ay) * (cx - bx) + (bx * bx + by * by) * (ax - cx)
+          + (cx * cx + cy * cy) * (bx - ax)) / d
+    r2 = (ax - ux) ** 2 + (ay - uy) ** 2
+    return (p[0] - ux) ** 2 + (p[1] - uy) ** 2 < r2 - 1e-12
+
+
+def delaunay(points):
+    """Delaunay triangulation via SciPy (robust on dense landmark grids)."""
+    from scipy.spatial import Delaunay
+    tri = Delaunay(np.asarray(points, dtype=np.float64))
+    return [tuple(int(i) for i in simplex) for simplex in tri.simplices]
+
+
+def _delaunay_bw(points):
+    """Bowyer-Watson fallback (unused when SciPy is available)."""
+    pts = [tuple(p) for p in points]
+    n = len(pts)
+    minx = min(p[0] for p in pts); maxx = max(p[0] for p in pts)
+    miny = min(p[1] for p in pts); maxy = max(p[1] for p in pts)
+    d = max(maxx - minx, maxy - miny) * 10 + 1
+    cx, cy = (minx + maxx) / 2, (miny + maxy) / 2
+    pts += [(cx - d, cy - d), (cx + d, cy - d), (cx, cy + d)]
+    tris = [(n, n + 1, n + 2)]
+    for i in range(n):
+        p = pts[i]
+        bad = [t for t in tris if circumcircle_contains(pts[t[0]], pts[t[1]], pts[t[2]], p)]
+        boundary = []
+        for t in bad:
+            for e in ((t[0], t[1]), (t[1], t[2]), (t[2], t[0])):
+                rev = (e[1], e[0])
+                if rev in boundary:
+                    boundary.remove(rev)
+                elif e not in boundary:
+                    boundary.append(e)
+        tris = [t for t in tris if t not in bad]
+        for e in boundary:
+            tris.append((e[0], e[1], i))
+    return [t for t in tris if all(idx < n for idx in t)]
+
+
+def compute_normals(vertices, faces):
+    normals = np.zeros_like(vertices)
+    for a, b, c in faces:
+        n = np.cross(vertices[b] - vertices[a], vertices[c] - vertices[a])
+        normals[a] += n; normals[b] += n; normals[c] += n
+    lens = np.linalg.norm(normals, axis=1, keepdims=True)
+    lens[lens == 0] = 1
+    return normals / lens
+
+
+def ellipsoid(cx, cy, cz, rx, ry, rz, seg=28, rings=20, v_offset=0):
+    verts, faces = [], []
+    for i in range(rings + 1):
+        theta = np.pi * i / rings
+        for j in range(seg):
+            phi = 2 * np.pi * j / seg
+            verts.append([
+                cx + rx * np.sin(theta) * np.cos(phi),
+                cy + ry * np.cos(theta),
+                cz + rz * np.sin(theta) * np.sin(phi),
+            ])
+    for i in range(rings):
+        for j in range(seg):
+            a = v_offset + i * seg + j
+            b = v_offset + i * seg + (j + 1) % seg
+            c = v_offset + (i + 1) * seg + j
+            d = v_offset + (i + 1) * seg + (j + 1) % seg
+            faces.append((a, b, c))
+            faces.append((b, d, c))
+    return verts, faces
+
+
+def cylinder(x, z, radius, y_top, y_bottom, seg=24, v_offset=0):
+    verts, faces = [], []
+    for y in (y_top, y_bottom):
+        for j in range(seg):
+            a = 2 * np.pi * j / seg
+            verts.append([x + radius * np.cos(a), y, z + radius * np.sin(a)])
+    for j in range(seg):
+        a = v_offset + j
+        b = v_offset + (j + 1) % seg
+        c = v_offset + seg + j
+        d = v_offset + seg + (j + 1) % seg
+        faces.append((a, b, c))
+        faces.append((b, d, c))
+    return verts, faces
+
+
+# ------------------------------------------------------------------ main
+
+def detect_views(image_paths):
+    import mediapipe as mp
+    face_mesh = mp.solutions.face_mesh
+    views = []
+    with face_mesh.FaceMesh(static_image_mode=True, max_num_faces=1,
+                            refine_landmarks=True, min_detection_confidence=0.4) as fm:
+        for path in image_paths:
+            img = load_rgb(path)
+            arr = np.array(img)
+            res = fm.process(arr)
+            if not res.multi_face_landmarks:
+                print(f"  ! no face found in {path} — skipped")
+                continue
+            lm = res.multi_face_landmarks[0].landmark
+            if len(lm) != NUM_LANDMARKS:
+                print(f"  ! {path}: expected {NUM_LANDMARKS} landmarks, got {len(lm)} — skipped")
+                continue
+            h, w = arr.shape[0], arr.shape[1]
+            pts = np.array([[l.x * w, l.y * h, l.z * w] for l in lm], dtype=np.float64)
+            ratio = yaw_ratio(lm)
+            views.append({
+                "path": path, "img": img, "pts": pts, "size": (w, h),
+                "yaw_ratio": ratio, "slot": angle_slot(ratio),
+                "norm": np.array([[l.x, l.y] for l in lm], dtype=np.float64),
+            })
+            print(f"  {os.path.basename(path)}: yaw_ratio={ratio:+.2f} slot={angle_slot(ratio)}")
+    return views
+
+
+def reconstruct(image_paths, out_dir, reference_hint=None):
+    os.makedirs(out_dir, exist_ok=True)
+    print(f"Detecting faces in {len(image_paths)} image(s)…")
+    views = detect_views(image_paths)
+    if not views:
+        print("ERROR: no faces detected in any image.", file=sys.stderr)
+        return 1
+
+    # reference = most frontal view (unless --reference forces one)
+    views.sort(key=lambda v: abs(v["yaw_ratio"]))
+    ref = views[0]
+    if reference_hint:
+        for v in views:
+            if reference_hint in os.path.basename(v["path"]):
+                ref = v
+                print(f"Reference forced by --reference: {os.path.basename(ref['path'])}")
+                break
+    ref_pts = ref["pts"]
+    print(f"Reference view: {os.path.basename(ref['path'])} (slot={ref['slot']})")
+
+    # triangulate on the reference view (shared landmark topology)
+    ref_xy = ref_pts[:, :2]
+    tris = delaunay(ref_xy)
+    # drop long spike triangles (across ears / outside the face oval)
+    edges = []
+    for a, b, c in tris:
+        for i, j in ((a, b), (b, c), (c, a)):
+            edges.append(np.linalg.norm(ref_xy[i] - ref_xy[j]))
+    edge_thresh = np.percentile(edges, 100) * 1.3  # lax: hull triangles must survive
+    tris = [t for t in tris
+            if all(np.linalg.norm(ref_xy[i] - ref_xy[j]) < edge_thresh
+                   for i, j in ((t[0], t[1]), (t[1], t[2]), (t[2], t[0])))]
+    print(f"Landmark mesh: {len(tris)} triangles")
+    _n = compute_normals(ref_pts, tris)
+    _nose_tri = min(tris, key=lambda t: np.linalg.norm(ref_pts[list(t)].mean(axis=0) - ref_pts[1]))
+    _tn = np.cross(ref_pts[_nose_tri[1]] - ref_pts[_nose_tri[0]], ref_pts[_nose_tri[2]] - ref_pts[_nose_tri[0]])
+    _centre = ref_pts.mean(axis=0)
+    if np.dot(_tn, ref_pts[1] - _centre) < 0:
+        tris = [(a, c, b) for a, b, c in tris]
+    # drop triangles that stretch across empty space beside the head or face away
+    _edges3 = []
+    for a, b, c in tris:
+        for i, j in ((a, b), (b, c), (c, a)):
+            _edges3.append(np.linalg.norm(ref_pts[i] - ref_pts[j]))
+    _edge3_thresh = np.percentile(_edges3, 98) * 2.4
+    _cx = (np.percentile(ref_pts[:, 0], 2) + np.percentile(ref_pts[:, 0], 98)) / 2
+    _cy = (np.percentile(ref_pts[:, 1], 2) + np.percentile(ref_pts[:, 1], 98)) / 2
+    _rx = max((np.percentile(ref_pts[:, 0], 98) - np.percentile(ref_pts[:, 0], 2)) / 2, 1e-6)
+    _ry = max((np.percentile(ref_pts[:, 1], 98) - np.percentile(ref_pts[:, 1], 2)) / 2, 1e-6)
+    _to_cam = np.array([0.0, 0.0, -1.0])
+    _pre_stage2 = list(tris)
+    _kept = []
+    for a, b, c in tris:
+        if max(np.linalg.norm(ref_pts[a] - ref_pts[b]), np.linalg.norm(ref_pts[b] - ref_pts[c]),
+               np.linalg.norm(ref_pts[c] - ref_pts[a])) > _edge3_thresh:
+            continue
+        _n = np.cross(ref_pts[b] - ref_pts[a], ref_pts[c] - ref_pts[a])
+        _ln = np.linalg.norm(_n)
+        if _ln > 0 and float(_n @ _to_cam) / _ln < -0.75:
+            continue
+        _kept.append((a, b, c))
+    tris = _kept
+    # orphan repair: never leave a landmark without triangles (holes at peaks)
+    _used = set()
+    for _t in tris:
+        _used.update(_t)
+    _have = set(tris)
+    for _v in range(len(ref_pts)):
+        if _v not in _used:
+            _cands = [t for t in _pre_stage2 if _v in t and t not in _have]
+            if _cands:
+                _best = min(_cands, key=lambda t: max(
+                    np.linalg.norm(ref_pts[t[0]] - ref_pts[t[1]]),
+                    np.linalg.norm(ref_pts[t[1]] - ref_pts[t[2]]),
+                    np.linalg.norm(ref_pts[t[2]] - ref_pts[t[0]])))
+                tris.append(_best)
+                _have.add(_best)
+                _used.update(_best)
+    ref_normals = compute_normals(ref_pts, tris)
+
+    # align + fuse views: 2D affine alignment (robust for turned heads) +
+    # linear z transfer, visibility weighting, per-vertex outlier rejection.
+    ref_face_w = float(np.percentile(ref_pts[:, 0], 98) - np.percentile(ref_pts[:, 0], 2))
+    fused_sum = ref_pts * 0.6
+    weights_acc = np.full(len(ref_pts), 0.6)
+    view_info = []
+    for view in views:
+        pts = view["pts"]
+        if view is ref:
+            aligned = pts.copy()
+            residuals = np.zeros(len(pts))
+            w = np.full(len(pts), 0.6)
+            R, scale = np.eye(3), 1.0
+        else:
+            mask = np.ones(len(pts), dtype=bool)
+            aligned = pts.copy()
+            M2, b2 = np.eye(2), np.zeros(2)
+            za, zb = 1.0, 0.0
+            for _ in range(3):
+                M2, b2 = affine_align(pts[mask, :2], ref_pts[mask, :2])
+                Az = np.hstack([pts[mask, 2:3], np.ones((mask.sum(), 1))])
+                zsol, *_ = np.linalg.lstsq(Az, ref_pts[mask, 2], rcond=None)
+                za, zb = float(zsol[0]), float(zsol[1])
+                aligned = np.empty_like(pts)
+                aligned[:, :2] = pts[:, :2] @ M2.T + b2
+                aligned[:, 2] = za * pts[:, 2] + zb
+                residuals = np.linalg.norm(aligned - ref_pts, axis=1)
+                new_mask = residuals <= np.percentile(residuals, 78)
+                if new_mask.sum() < 60 or (new_mask == mask).all():
+                    break
+                mask = new_mask
+            # clamp transferred depth to a sane band around the reference
+            zlo, zhi = np.percentile(ref_pts[:, 2], [0.5, 99.5])
+            aligned[:, 2] = np.clip(aligned[:, 2], zlo - 0.25 * ref_face_w, zhi + 0.25 * ref_face_w)
+            yaw_rad = float(np.clip(view["yaw_ratio"] * 1.75, -1.75, 1.75))
+            to_cam = np.array([np.sin(yaw_rad), 0.0, -np.cos(yaw_rad)])
+            facing = np.clip(ref_normals @ to_cam, 0.0, 1.0)
+            sigma = max(np.percentile(residuals, 70), 1e-6)
+            w = (facing ** 1.5 + 0.05) * np.exp(-(residuals ** 2) / (2 * (2.0 * sigma) ** 2))
+            # per-vertex outlier rejection: never drag a vertex far from the reference
+            dist_ref = np.linalg.norm(aligned - ref_pts, axis=1)
+            w = np.where(dist_ref > 0.28 * ref_face_w, 0.0, w)
+            R, scale = np.eye(3), 1.0
+        view["aligned"] = aligned
+        view["weights"] = w
+        view["R"] = R
+        view["scale"] = scale
+        view_info.append({
+            "image": os.path.basename(view["path"]),
+            "yaw_ratio": round(view["yaw_ratio"], 3),
+            "slot": view["slot"],
+            "is_reference": view is ref,
+            "mean_weight": round(float(w.mean()), 3),
+        })
+        if view is not ref:
+            fused_sum += aligned * w[:, None]
+            weights_acc += w
+    fused = fused_sum / weights_acc[:, None]
+
+    # centre the head at the nose landmark, face toward -Z (camera side)
+    centre = fused[1].copy()
+    fused = fused - centre
+    face_w = np.percentile(fused[:, 0], 98) - np.percentile(fused[:, 0], 2)
+
+    # ---- Laplacian smoothing of face vertices (removes depth spikes) ----
+    _adj = [set() for _ in range(len(fused))]
+    for _a, _b, _c in tris:
+        _adj[_a].update((_b, _c)); _adj[_b].update((_a, _c)); _adj[_c].update((_a, _b))
+    _org = fused.copy()
+    for _it in range(2):
+        _new = _org.copy()
+        for _i in range(len(_org)):
+            if _adj[_i]:
+                _new[_i] = _org[_i] + 0.35 * (np.mean([_org[_j] for _j in _adj[_i]], axis=0) - _org[_i])
+        _org = _new
+    fused = _org
+    # boundary-ring xy from the (frontal) reference: rotated-view affine
+    # fusion bows the silhouette (corners rise, forehead peak sinks); the
+    # front view's own 2D positions are the trustworthy silhouette
+    _ref_c = ref_pts - ref_pts[1]
+    _rx = max((np.percentile(fused[:, 0], 98) - np.percentile(fused[:, 0], 2)) / 2, 1e-6)
+    _ry = max((np.percentile(fused[:, 1], 99) - np.percentile(fused[:, 1], 1)) / 2, 1e-6)
+    _e = np.sqrt((fused[:, 0] / _rx) ** 2 + (fused[:, 1] / _ry) ** 2)
+    _w = np.clip((_e - 0.55) / 0.45, 0.0, 1.0) ** 1.5 * 0.9
+    fused[:, 0] = (1 - _w) * fused[:, 0] + _w * _ref_c[:, 0]
+    fused[:, 1] = (1 - _w) * fused[:, 1] + _w * _ref_c[:, 1]
+    # flatten curled top corners: clamp depth of topmost vertices to the forehead plane
+    _top_mask = fused[:, 1] < np.percentile(fused[:, 1], 12)
+    _z_med_top = np.median(fused[_top_mask, 2])
+    _z_floor = _z_med_top - 0.035 * face_w
+    fused[_top_mask, 2] = np.maximum(fused[_top_mask, 2], _z_floor)
+    for _it in range(2):
+        _new = fused.copy()
+        for _i in range(len(fused)):
+            if _adj[_i]:
+                _new[_i] = fused[_i] + 0.30 * (np.mean([fused[_j] for _j in _adj[_i]], axis=0) - fused[_i])
+        fused = _new
+    # drop triangles poking in front of the nose plane (spurious forehead spikes)
+    _nose_z = fused[1][2]
+    tris = [t for t in tris if all(fused[k][2] > _nose_z - 0.12 * face_w for k in t)]
+    print(f"Front-spike filter: {len(tris)} triangles remain")
+    # drop triangles touching spike vertices (far from neighbour centroid)
+    _bad = set()
+    for _i in range(len(fused)):
+        if _adj[_i]:
+            _cen = np.mean([fused[_j] for _j in _adj[_i]], axis=0)
+            if np.linalg.norm(fused[_i] - _cen) > 0.16 * face_w:
+                _bad.add(_i)
+    if _bad:
+        tris = [t for t in tris if not any(k in _bad for k in t)]
+        print(f"Spike-vertex filter: removed {len(_bad)} vertices, {len(tris)} triangles remain")
+
+    # ---- texture atlas: one cell per view, vertex picks its best view
+    n = len(views)
+    cols = int(np.ceil(np.sqrt(n)))
+    rows = int(np.ceil(n / cols))
+    cell = 1024
+    gutter = 28
+    atlas_size = cols * cell
+    atlas = Image.new("RGB", (atlas_size, rows * cell), (24, 24, 24))
+    choice = np.zeros(len(fused), dtype=int)
+    best_w = np.full(len(fused), -1.0)
+    for vi, view in enumerate(views):
+        score = view["weights"] * (1.35 if view is ref else 1.0)
+        better = score > best_w
+        choice[better] = vi
+        best_w[better] = score[better]
+    uvs = np.zeros((len(fused), 2))
+    for vi, view in enumerate(views):
+        cx0 = (vi % cols) * cell
+        cy0 = (vi // cols) * cell
+        big = view["img"].resize((cell + 2 * gutter, cell + 2 * gutter), Image.LANCZOS)
+        atlas.paste(big, (cx0 - gutter, cy0 - gutter))
+        sel = choice == vi
+        uvs[sel, 0] = (cx0 + view["norm"][sel, 0] * (cell + 2 * gutter) - gutter) / atlas_size
+        uvs[sel, 1] = 1.0 - (cy0 + view["norm"][sel, 1] * (cell + 2 * gutter) - gutter) / (rows * cell)
+    atlas_path = os.path.join(out_dir, "texture.jpg")
+    atlas.save(atlas_path, quality=88)
+
+    # ---- duplicate face vertices per triangle so each face samples one view cell
+    face_positions, face_uvs_dup, face_lm = [], [], []
+    for _a, _b, _c in tris:
+        _votes = {}
+        for _k in (_a, _b, _c):
+            _votes[int(choice[_k])] = _votes.get(int(choice[_k]), 0.0) + float(best_w[_k])
+        _vi = max(_votes, key=_votes.get)
+        _view = views[_vi]
+        _cx0 = (_vi % cols) * cell
+        _cy0 = (_vi // cols) * cell
+        for _k in (_a, _b, _c):
+            face_positions.append(fused[_k])
+            face_uvs_dup.append(((_cx0 + _view["norm"][_k, 0] * (cell + 2 * gutter) - gutter) / atlas_size,
+                                 1.0 - (_cy0 + _view["norm"][_k, 1] * (cell + 2 * gutter) - gutter) / (rows * cell)))
+            face_lm.append(_k)
+    face_tris_dup = [(3 * i, 3 * i + 1, 3 * i + 2) for i in range(len(tris))]
+
+    # ---- completion geometry: hair shell, ears, neck
+    top_y = np.percentile(fused[:, 1], 1)
+    chin_y = np.percentile(fused[:, 1], 99)
+    x_lo, x_hi = np.percentile(fused[:, 0], [1, 99])
+    z_front = np.percentile(fused[:, 2], 2)
+    z_back = np.percentile(fused[:, 2], 90) + face_w * 0.52
+    # Hair shell: pushed back so its front surface stays behind the face
+    # surface everywhere below the hairline (nose depth is the anchor).
+    _face_h = chin_y - top_y
+    hair_r = np.array([(x_hi - x_lo) / 2 * 1.04, _face_h * 0.54, face_w * 0.36])
+    hair_c = np.array([(x_lo + x_hi) / 2, top_y - face_w * 0.14 + hair_r[1],
+                       z_front + face_w * 0.30 + hair_r[2]])
+    hair_verts, hair_faces = ellipsoid(*hair_c, *hair_r)
+
+    def skin_sample(lm_index):
+        nx, ny = ref["norm"][lm_index]
+        x = int(np.clip(nx * ref["size"][0], 2, ref["size"][0] - 3))
+        y = int(np.clip(ny * ref["size"][1], 2, ref["size"][1] - 3))
+        patch = np.array(ref["img"])[y - 2:y + 3, x - 2:x + 3].reshape(-1, 3)
+        return patch.mean(axis=0) / 255.0
+
+    skin_rgb = np.clip(skin_sample(10), 0, 1)
+    ear_parts = []
+    vert_count = len(face_positions) + len(hair_verts)
+    for ear_lm in (234, 454):
+        c = fused[ear_lm].copy()
+        c[0] += np.sign(c[0]) * face_w * 0.015
+        ev, ef = ellipsoid(c[0], c[1], c[2], face_w * 0.045, face_w * 0.095, face_w * 0.055,
+                           seg=16, rings=12, v_offset=vert_count)
+        ear_parts.append((ev, ef))
+        vert_count += len(ev)
+    neck_cx, neck_cz = float(fused[152][0]), float(fused[152][2]) + face_w * 0.06
+    neck_verts, neck_faces = cylinder(
+        neck_cx, neck_cz, face_w * 0.17, chin_y - face_w * 0.02, chin_y + face_w * 0.30,
+        seg=20, v_offset=vert_count)
+
+    # ---- write OBJ
+    face_normals = compute_normals(fused, tris)
+    hair_normals = compute_normals(np.array(hair_verts), hair_faces)
+    ear_normals = []
+    for ev, ef in ear_parts:
+        ear_normals.append(compute_normals(np.array(ev), [(a - min(min(f) for f in ef), b - min(min(f) for f in ef), c - min(min(f) for f in ef)) for a, b, c in ef]))
+    neck_normals = compute_normals(np.array(neck_verts),
+                                   [(a - min(min(f) for f in neck_faces), b - min(min(f) for f in neck_faces), c - min(min(f) for f in neck_faces)) for a, b, c in neck_faces])
+
+    obj_path = os.path.join(out_dir, "face.obj")
+    with open(obj_path, "w") as f:
+        f.write("# Face Rigger reconstruction — textured landmark mesh + completion geometry\n")
+        f.write("mtllib face.mtl\n")
+        for p3 in face_positions:
+            f.write(f"v {p3[0]:.5f} {-p3[1]:.5f} {-p3[2]:.5f}\n")
+        for p3 in hair_verts:
+            f.write(f"v {p3[0]:.5f} {-p3[1]:.5f} {-p3[2]:.5f}\n")
+        for ev, _ in ear_parts:
+            for p3 in ev:
+                f.write(f"v {p3[0]:.5f} {-p3[1]:.5f} {-p3[2]:.5f}\n")
+        for p3 in neck_verts:
+            f.write(f"v {p3[0]:.5f} {-p3[1]:.5f} {-p3[2]:.5f}\n")
+        # normals: flip to OBJ space (x, -y, -z)
+        def flip(n):
+            return np.array([n[0], -n[1], -n[2]])
+        normals_all = [flip(face_normals[_lm]) for _lm in face_lm] + [flip(n) for n in hair_normals]
+        for en in ear_normals:
+            normals_all += [flip(n) for n in en]
+        normals_all += [flip(n) for n in neck_normals]
+        for n in normals_all:
+            f.write(f"vn {n[0]:.5f} {n[1]:.5f} {n[2]:.5f}\n")
+        for u, v in face_uvs_dup:
+            f.write(f"vt {u:.5f} {v:.5f}\n")
+        f.write("g face\nusemtl face\n")
+        for a, b, c in face_tris_dup:
+            f.write(f"f {a+1}/{a+1}/{a+1} {b+1}/{b+1}/{b+1} {c+1}/{c+1}/{c+1}\n")
+        off = len(face_positions)
+        f.write("g hair\nusemtl hair\n")
+        for a, b, c in hair_faces:
+            f.write(f"f {a+off+1}//{a+off+1} {b+off+1}//{b+off+1} {c+off+1}//{c+off+1}\n")
+        off += len(hair_verts)
+        f.write("g ears\nusemtl skin\n")
+        for ev, ef in ear_parts:
+            for a, b, c in ef:
+                f.write(f"f {a+1}//{a+1} {b+1}//{b+1} {c+1}//{c+1}\n")
+            off += len(ev)
+        f.write("g neck\nusemtl skin\n")
+        for a, b, c in neck_faces:
+            f.write(f"f {a+1}//{a+1} {b+1}//{b+1} {c+1}//{c+1}\n")
+
+    # hair texture: salt-and-pepper streaks
+    rng = np.random.default_rng(4101)
+    streak = rng.random((256, 1))
+    noise = rng.random((256, 256))
+    t = np.clip(streak * 0.45 + noise * 0.65 - 0.15, 0, 1)
+    dark = np.array([84, 64, 48]); light = np.array([214, 214, 208])
+    hair_img = (dark[None, None, :] * (1 - t[..., None]) + light[None, None, :] * t[..., None]).astype(np.uint8)
+    Image.fromarray(hair_img).save(os.path.join(out_dir, "hair_texture.png"))
+
+    sr, sg, sb = [int(round(float(v) * 255)) for v in skin_rgb]
+    with open(os.path.join(out_dir, "face.mtl"), "w") as f:
+        f.write("# Face Rigger reconstruction materials\n")
+        f.write("newmtl face\nKa 1 1 1\nKd 1 1 1\nKs 0.05 0.05 0.05\nNs 18\nmap_Kd texture.jpg\n")
+        f.write("newmtl hair\nKa 1 1 1\nKd 1 1 1\nKs 0.02 0.02 0.02\nNs 8\nmap_Kd hair_texture.png\n")
+        f.write(f"newmtl skin\nKa {sr/255:.3f} {sg/255:.3f} {sb/255:.3f}\n"
+                f"Kd {sr/255:.3f} {sg/255:.3f} {sb/255:.3f}\nKs 0.04 0.04 0.04\nNs 14\n")
+
+    slots_present = sorted({v["slot"] for v in views})
+    all_slots = ["front", "left45", "right45", "leftProfile", "rightProfile"]
+    report = {
+        "views": view_info,
+        "slots_present": slots_present,
+        "slots_missing": [s for s in all_slots if s not in slots_present],
+        "landmarks": len(fused),
+        "triangles": len(tris),
+        "note": "Minimum viable capture is front + both 45-degree views; both profiles are recommended.",
+    }
+    with open(os.path.join(out_dir, "report.json"), "w") as f:
+        json.dump(report, f, indent=2)
+    with open(os.path.join(out_dir, "topology.json"), "w") as f:
+        json.dump({"landmarks": NUM_LANDMARKS, "triangles": [list(t) for t in tris]}, f)
+
+    print(f"\nWrote {obj_path}")
+    print(f"Slots present: {slots_present}")
+    if report["slots_missing"]:
+        print(f"Slots still missing (recommended): {report['slots_missing']}")
+    else:
+        print("All five angle slots covered — full multi-view capture.")
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("images", nargs="*", help="Photos at different angles (front, ±45°, profiles…). Defaults to assets/reference/*.jpg")
+    ap.add_argument("--input-dir", help="Folder of angle photos (alternative to positional images)")
+    ap.add_argument("--out", default=None, help="Output folder (default: <repo>/assets/reconstructed)")
+    ap.add_argument("--reference", default=None, help="Substring of the filename to force as the reference (most frontal) view")
+    args = ap.parse_args()
+
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    images = list(args.images)
+    if args.input_dir:
+        images += sorted(glob.glob(os.path.join(args.input_dir, "*.*g")))
+    if not images:
+        images = sorted(glob.glob(os.path.join(repo_root, "assets", "reference", "*.jpg")))
+    out = args.out or os.path.join(repo_root, "assets", "reconstructed")
+    if not images:
+        print("ERROR: no images given and none found in assets/reference/", file=sys.stderr)
+        return 1
+    return reconstruct(images, out, reference_hint=args.reference)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

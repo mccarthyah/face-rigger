@@ -52,6 +52,8 @@ var dragging: bool = false
 var rig_root: Node3D
 var head_root: Node3D
 var head_mesh_inst: MeshInstance3D
+var photo_rig: Node3D
+var photo_on: bool = false
 var hair_inst: MeshInstance3D
 var sideburn_l: MeshInstance3D
 var sideburn_r: MeshInstance3D
@@ -149,13 +151,14 @@ var chain_mesh: TorusMesh
 func _ready() -> void:
 	rng.seed = 20261229
 	params = _default_params()
-	toggles = {"idle": true, "talk": false, "follow": false, "cap": false, "glasses": true, "reference": false}
+	toggles = {"idle": true, "talk": false, "follow": false, "cap": false, "glasses": true, "reference": false, "photo": false}
 	param_defs = _make_param_defs()
 	_make_meshes()
 	_make_materials()
 	_build_scene_3d()
 	_build_rig()
 	_rebuild_head_mesh()
+	_setup_photo_head()
 	_build_ui()
 	_sync_ui_from_params()
 	_update_camera()
@@ -586,6 +589,114 @@ func _tri(st: SurfaceTool, a: Vector3, b: Vector3, c: Vector3, ua: Vector2, ub: 
 	st.add_vertex(c)
 
 
+func _collect_mesh_instances(n: Node, out: Array) -> void:
+	for c in n.get_children():
+		if c is MeshInstance3D:
+			out.append(c)
+		_collect_mesh_instances(c, out)
+
+
+func _setup_photo_head() -> void:
+	var obj_path := "res://assets/reconstructed/face.obj"
+	if not ResourceLoader.exists(obj_path):
+		return
+	var ps = load(obj_path) as PackedScene
+	if ps == null:
+		return
+	var inst = ps.instantiate()
+	if inst == null:
+		return
+	var face_tex = load("res://assets/reconstructed/texture.jpg") as Texture2D
+	var hair_tex = load("res://assets/reconstructed/hair_texture.png") as Texture2D
+	var meshes: Array = []
+	_collect_mesh_instances(inst, meshes)
+	if meshes.is_empty():
+		return
+	var bounds := AABB()
+	var first := true
+	var surf_names: Array = []
+	var matched := false
+	for mi_v in meshes:
+		var mi = mi_v as MeshInstance3D
+		if mi.mesh == null:
+			continue
+		var b = mi.get_aabb()
+		if first:
+			bounds = b
+			first = false
+		else:
+			bounds = bounds.merge(b)
+		for si in range(mi.mesh.get_surface_count()):
+			var nm = mi.mesh.surface_get_name(si).to_lowercase()
+			surf_names.append(nm)
+			if nm.contains("face") or nm.contains("hair"):
+				matched = true
+	var skin_mat := StandardMaterial3D.new()
+	skin_mat.albedo_color = Color(0.85, 0.66, 0.53)
+	skin_mat.roughness = 0.72
+	var face_mat := StandardMaterial3D.new()
+	if face_tex != null:
+		face_mat.albedo_texture = face_tex
+	face_mat.roughness = 0.68
+	var hair_mat_p := StandardMaterial3D.new()
+	if hair_tex != null:
+		hair_mat_p.albedo_texture = hair_tex
+	hair_mat_p.roughness = 0.92
+	var gi := 0
+	for mi_v in meshes:
+		var mi = mi_v as MeshInstance3D
+		if mi.mesh == null:
+			continue
+		for si in range(mi.mesh.get_surface_count()):
+			var m: StandardMaterial3D
+			if matched:
+				var nm = str(surf_names[gi])
+				if nm.contains("face"):
+					m = face_mat
+				elif nm.contains("hair"):
+					m = hair_mat_p
+				else:
+					m = skin_mat
+			else:
+				if gi == 0:
+					m = face_mat
+				elif gi == 1:
+					m = hair_mat_p
+				else:
+					m = skin_mat
+			mi.set_surface_override_material(si, m)
+			gi += 1
+	photo_rig = Node3D.new()
+	photo_rig.name = "PhotoHead"
+	var s = 1.85 / maxf(bounds.size.y, 0.001)
+	inst.scale = Vector3.ONE * s
+	inst.position = -bounds.get_center() * s
+	photo_rig.add_child(inst)
+	head_root.add_child(photo_rig)
+	toggles["photo"] = true
+	_sync_photo_scale()
+	_set_photo_mode(true)
+
+
+func _set_photo_mode(on: bool) -> void:
+	photo_on = on
+	if photo_rig == null:
+		return
+	photo_rig.visible = on
+	for child in head_root.get_children():
+		if child != photo_rig:
+			(child as Node3D).visible = not on
+
+
+func _sync_photo_scale() -> void:
+	if photo_rig == null:
+		return
+	photo_rig.scale = Vector3(
+		p("head_width") / 1.03,
+		p("head_height") / 1.00,
+		p("head_depth") / 0.98)
+
+
 func _rebuild_head_mesh() -> void:
 	if head_mesh_inst == null:
 		return
@@ -616,6 +727,9 @@ func _rebuild_head_mesh() -> void:
 			_tri(st, b, c, d, uvb, uvc, uvd)
 	st.generate_normals()
 	head_mesh_inst.mesh = st.commit()
+	if photo_rig != null:
+		_set_photo_mode(bool(toggles.get("photo", false)))
+		_sync_photo_scale()
 
 # ------------------------------------------------------------ layout
 
@@ -891,6 +1005,10 @@ func _process(delta: float) -> void:
 		needs_rebuild = false
 
 	_layout(eff_mouth, smile_eff)
+	if photo_rig != null and photo_on:
+		for child in head_root.get_children():
+			if child != photo_rig:
+				(child as Node3D).visible = false
 
 	# head pose: base sliders + idle sway + follow-cursor influence
 	var yaw := deg_to_rad(p("head_yaw"))
@@ -1011,6 +1129,7 @@ func _build_ui() -> void:
 		["cap", "Surgical cap"],
 		["glasses", "Glasses up on head"],
 		["reference", "Show reference photo"],
+		["photo", "Photo head (reconstructed mesh)"],
 	]
 	for td in toggle_defs:
 		var cb := CheckBox.new()
@@ -1149,6 +1268,8 @@ func _on_toggle_toggled(pressed: bool, id: String) -> void:
 	toggles[id] = pressed
 	if id == "reference" and ref_rect != null:
 		ref_rect.visible = pressed
+	if id == "photo":
+		_set_photo_mode(pressed)
 
 
 func _on_cap_style_selected(index: int) -> void:
@@ -1232,7 +1353,7 @@ func _apply_selected_preset() -> void:
 
 func _reset_likeness() -> void:
 	params = _default_params()
-	toggles = {"idle": true, "talk": false, "follow": false, "cap": false, "glasses": true, "reference": false}
+	toggles = {"idle": true, "talk": false, "follow": false, "cap": false, "glasses": true, "reference": false, "photo": photo_rig != null}
 	cap_style = 0
 	_on_cap_style_selected(0)
 	_sync_ui_from_params()
@@ -1264,7 +1385,7 @@ func _load_preset() -> void:
 	for k in _default_params().keys():
 		if cfg.has_section_key("face", str(k)):
 			params[str(k)] = float(cfg.get_value("face", str(k), params[k]))
-	for k in ["idle", "talk", "follow", "cap", "glasses", "reference"]:
+	for k in ["idle", "talk", "follow", "cap", "glasses", "reference", "photo"]:
 		if cfg.has_section_key("toggles", k):
 			toggles[k] = bool(cfg.get_value("toggles", k, toggles[k]))
 	cap_style = int(cfg.get_value("toggles", "cap_style", 0))

@@ -4,8 +4,11 @@
 #  copy web_export/* over docs/ and commit.)
 set -euo pipefail
 cd "$(dirname "$0")/.."
-mkdir -p docs/assets/reference
+mkdir -p docs/assets/reference docs/assets/reconstructed
 cp index.html app.js style.css docs/
 cp assets/reference/portrait_front.jpg docs/assets/reference/
+# reconstructed head mesh + textures (loaded by the web viewer; Godot uses the root copy)
+cp assets/reconstructed/face.obj assets/reconstructed/texture.jpg \
+   assets/reconstructed/hair_texture.png assets/reconstructed/face.mtl docs/assets/reconstructed/
 : > docs/.nojekyll
 echo "docs/ updated — commit and push to publish via GitHub Pages."
