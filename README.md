@@ -107,11 +107,12 @@ and fakes yaw/pitch with a squash transform.
 ## GitHub Pages
 
 The playable web build is published at
-<https://mccarthyah.github.io/face-rigger/> from the `docs/` folder on this
-branch (Pages source: branch + `/docs`). `docs/` is a copy of the browser
+<https://mccarthyah.github.io/face-rigger/> by the GitHub Actions workflow in
+`.github/workflows/pages.yml`, which uploads the `docs/` folder on every push
+to this branch (and to `main` after merge). `docs/` is a copy of the browser
 mirror (`index.html`/`app.js`/`style.css`) — regenerate it after changing the
-mirror with `./tools/sync_pages.sh`, then commit and push; Pages rebuilds
-automatically.
+mirror with `./tools/sync_pages.sh`, then commit and push; the workflow
+redeploys automatically.
 
 To publish the Godot web export instead once you've built it locally, copy
 `web_export/*` over `docs/` (keeping `docs/.nojekyll`), commit, and push.
@@ -128,6 +129,9 @@ assets/reference/        downscaled portraits the likeness was read from
 export_presets.cfg       Web preset (single-threaded, web_export/index.html)
 tools/export_web.sh      one-command Godot 4.8 web export
 tools/serve_web.py       static server with .wasm MIME + COOP/COEP headers
+tools/sync_pages.sh      regenerate docs/ (the GitHub Pages build) from the mirror
+.github/workflows/pages.yml  deploys docs/ to GitHub Pages on push
+docs/                    GitHub Pages build (copy of the browser mirror)
 index.html/app.js/style.css  browser mirror preview (same sliders)
 icon.svg                 project icon
 ```
