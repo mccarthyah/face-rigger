@@ -1,0 +1,18 @@
+# Godot
+.godot/
+*.translation
+.mono/
+data_*/
+mono_crash.*.json
+
+# Web export output (regenerate with tools/export_web.sh)
+web_export/
+face-rigger-godot48.zip
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.tmp
+__pycache__/
