@@ -51,7 +51,7 @@ def shade_of(obj_name, strand_idx):
     return SHADES[h % 3]
 
 
-def build_tubes(pts, radii):
+def build_tubes(pts, radii, phase):
     """pts: (P,3) world resampled points, radii: (P,) -> verts, normals, faces(local)."""
     P = len(pts)
     tang = np.zeros_like(pts)
@@ -67,7 +67,7 @@ def build_tubes(pts, radii):
     n1 = n1 / np.maximum(np.linalg.norm(n1, axis=1, keepdims=True), 1e-12)
     n2 = np.cross(n1, tang)
     angs = np.pi / 4 + np.arange(SIDES) * (2 * np.pi / SIDES)
-    verts, norms = [], []
+    verts, norms, uvs = [], [], []
     for i in range(P):
         t = i / max(P - 1, 1)  # 0 root -> 1 tip: extra bulk at the root
         r = max(radii[i] * RADIUS_SCALE, RADIUS_MIN * (1.35 - 0.75 * t))
@@ -75,6 +75,7 @@ def build_tubes(pts, radii):
             d = np.cos(a) * n1[i] + np.sin(a) * n2[i]
             verts.append(pts[i] + d * r)
             norms.append(d)
+            uvs.append((t, phase))  # (along-strand 0=root..1=tip, random phase) for viewer wind
     faces = []
     for i in range(P - 1):
         for k in range(SIDES):
@@ -83,7 +84,7 @@ def build_tubes(pts, radii):
             c, d = (i + 1) * SIDES + k, (i + 1) * SIDES + k2
             faces.append((a, b, c))
             faces.append((b, d, c))
-    return np.array(verts), np.array(norms), faces
+    return np.array(verts), np.array(norms), np.array(uvs), faces
 
 
 def main():
@@ -97,7 +98,7 @@ def main():
     out_dir = args.out or os.path.join(repo, 'assets', 'mira')
 
     bpy.ops.wm.open_mainfile(filepath=args.blend)
-    groups = {s: {'v': [], 'n': [], 'f': [], 'off': 0} for s in SHADES}
+    groups = {s: {'v': [], 'n': [], 'uv': [], 'f': [], 'off': 0} for s in SHADES}
     total_strands = 0
     for ob in bpy.data.objects:
         if ob.type != 'CURVES':
@@ -128,10 +129,12 @@ def main():
             if b - a < 2:
                 continue
             idx = np.unique(np.linspace(a, b - 1, min(MAX_PTS, b - a)).round().astype(int))
-            v, n, f = build_tubes(pos_w[idx], rad[idx])
+            phase = int(hashlib.md5(f'{ob.name}:{si}:phase'.encode()).hexdigest()[:6], 16) / 0xFFFFFF
+            v, n, uv_, f = build_tubes(pos_w[idx], rad[idx], phase)
             g = groups[shade_of(ob.name, si)]
             g['v'].append(v)
             g['n'].append(n)
+            g['uv'].append(uv_)
             o = g['off']
             g['f'].extend((x + o, y + o, z + o) for x, y, z in f)
             g['off'] += len(v)
@@ -153,20 +156,24 @@ def main():
             g = groups[s]
             v = np.concatenate(g['v']) if g['v'] else np.zeros((0, 3))
             n = np.concatenate(g['n']) if g['n'] else np.zeros((0, 3))
-            blocks.append((s, v, n, g['f'], offset))
+            uv = np.concatenate(g['uv']) if g['uv'] else np.zeros((0, 2))
+            blocks.append((s, v, uv, n, g['f'], offset))
             offset += len(v)
-        for s, v, n, f, off in blocks:
+        for s, v, uv, n, f, off in blocks:
             for p in pipe(v):
                 fo.write(f'v {p[0]:.3f} {p[1]:.3f} {p[2]:.3f}\n')
-        for s, v, n, f, off in blocks:
+        for s, v, uv, n, f, off in blocks:
+            for u in uv:
+                fo.write(f'vt {u[0]:.4f} {u[1]:.4f}\n')
+        for s, v, uv, n, f, off in blocks:
             for p in pipe(n):
                 fo.write(f'vn {p[0]:.3f} {p[1]:.3f} {p[2]:.3f}\n')
-        for s, v, n, f, off in blocks:
+        for s, v, uv, n, f, off in blocks:
             if not f:
                 continue
             fo.write(f'g {s}\nusemtl {s}\n')
             for a, b, c in f:
-                fo.write(f'f {a+1+off}//{a+1+off} {b+1+off}//{b+1+off} {c+1+off}//{c+1+off}\n')
+                fo.write(f'f {a+1+off}/{a+1+off}/{a+1+off} {b+1+off}/{b+1+off}/{b+1+off} {c+1+off}/{c+1+off}/{c+1+off}\n')
             total_tris += len(f)
     print(f'exported hair: {total_strands} strands, {total_tris} tris -> {out_dir}/hair.obj', flush=True)
 

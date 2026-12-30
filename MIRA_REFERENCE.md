@@ -22,7 +22,9 @@ GitHub Pages under `docs/assets/mira/`.
   brow_r, lash_l, lash_r, hoop_l, hoop_r` (373,496 tris).
 - `tools/export_mira_hair.py` — the hair grooms hold ~30,730 Curves strands
   (43–57 pts each); thinned to 4,622 strands × 12 points as 3-sided tubes
-  (radius ×8 plus root bulk, three shade groups; `hair.obj`, 305,052 tris).
+  (radius ×8 plus root bulk, three shade groups; `hair.obj`, 305,052 tris;
+  each vertex also carries along-strand + phase UV tags the viewer uses
+  for its Wind slider sway).
   Sparser/thinner settings looked balding in the viewer — keep the density.
 - The web viewer offers Mira as a third selectable model; the published
   copy lives in `docs/assets/mira/` (regenerate with

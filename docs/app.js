@@ -23,6 +23,7 @@ const PARAMS = [
   { id: 'turn',  label: 'Turn',  min: -70, max: 70, def: 0, fmt: v => Math.round(v) + '°' },
   { id: 'nod',   label: 'Nod',   min: -35, max: 35, def: 0, fmt: v => Math.round(v) + '°' },
   { id: 'light', label: 'Light', min: 0.3, max: 1.8, def: 1.0, fmt: v => v.toFixed(2) },
+  { id: 'wind',  label: 'Wind (Mira hair)', min: 0, max: 1, def: 0.35, fmt: v => Math.round(v * 100) + '%' },
 ];
 const P = {};
 for (const p of PARAMS) if (p.id) P[p.id] = p.def;
@@ -151,7 +152,54 @@ function hairCanvasTexture() {
   t.wrapS = t.wrapT = THREE.RepeatWrapping;
   return t;
 }
-const skinMat = new THREE.MeshStandardMaterial({ color: 0xd9a988, roughness: 0.72 });
+/* shared uniforms for wind (Mira hair) and touch deformation (skin/hair):
+   patched materials all reference these same objects, so one update hits every program */
+const windUniforms = {
+  uTime: { value: 0 },
+  uWindAmp: { value: 0 },
+  uTouchPos: { value: new THREE.Vector3() },
+  uTouchDir: { value: new THREE.Vector3() },
+  uTouchAmp: { value: 0 },
+  uTouchRad: { value: 0.5 },
+};
+function patchTouch(mat) {
+  // soft-body poke: vertices near uTouchPos are pulled along uTouchDir (gaussian falloff)
+  mat.onBeforeCompile = shader => {
+    Object.assign(shader.uniforms, windUniforms);
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', `#include <common>
+        uniform vec3 uTouchPos; uniform vec3 uTouchDir;
+        uniform float uTouchAmp; uniform float uTouchRad;`)
+      .replace('#include <begin_vertex>', `#include <begin_vertex>
+        float td = distance(transformed, uTouchPos);
+        transformed += uTouchDir * (exp(-td*td/(uTouchRad*uTouchRad)) * uTouchAmp);`);
+  };
+  mat.customProgramCacheKey = () => 'touchskin';
+  return mat;
+}
+function patchWindHair(mat) {
+  // wind sway + flutter weighted by aWind.x (0 at root, 1 at tip), plus the touch pull
+  mat.onBeforeCompile = shader => {
+    Object.assign(shader.uniforms, windUniforms);
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', `#include <common>
+        attribute vec2 aWind;
+        uniform float uTime; uniform float uWindAmp;
+        uniform vec3 uTouchPos; uniform vec3 uTouchDir;
+        uniform float uTouchAmp; uniform float uTouchRad;`)
+      .replace('#include <begin_vertex>', `#include <begin_vertex>
+        float bendF = pow(aWind.x, 1.6);
+        float ph = aWind.y * 6.28318;
+        float sway = sin(uTime*1.9 + ph + transformed.x*1.3 + transformed.y*0.8);
+        float flutter = sin(uTime*7.1 + ph*3.7 + aWind.x*11.0);
+        transformed += vec3(0.9, 0.28, 0.5) * (sway*0.75 + flutter*0.35) * bendF * uWindAmp;
+        float td = distance(transformed, uTouchPos);
+        transformed += uTouchDir * (exp(-td*td/(uTouchRad*uTouchRad)) * uTouchAmp) * (0.25 + 0.75*bendF);`);
+  };
+  mat.customProgramCacheKey = () => 'windhair';
+  return mat;
+}
+const skinMat = patchTouch(new THREE.MeshStandardMaterial({ color: 0xd9a988, roughness: 0.72 }));
 /* selectable built-in models: photo reconstruction vs generated+polished vs Mira */
 const MODELS = {
   canonical: { dir: 'assets/reconstructed', skin: 0xd9a988, fallback: ['face', 'hair', 'skin', 'skin', 'eye'] },
@@ -162,20 +210,22 @@ const MODELS = {
 let currentModel = 'canonical';
 let fileMats = null;
 function buildFileMats(dir, skinColor) {
-  return {
+  const m = {
     face: new THREE.MeshStandardMaterial({ map: srgbTex(dir + '/texture.jpg'), roughness: 0.68 }),
     hair: new THREE.MeshStandardMaterial({ map: srgbTex(dir + '/hair_texture.png'), roughness: 0.92 }),
     eye: new THREE.MeshStandardMaterial({ map: srgbTex(dir + '/eyeball_texture.png'), roughness: 0.5 }),
     skin: new THREE.MeshStandardMaterial({ color: skinColor, roughness: 0.72 }),
     socket: new THREE.MeshStandardMaterial({ color: 0x2a1d16, roughness: 0.95 }),
   };
+  patchTouch(m.face); patchTouch(m.skin);
+  return m;
 }
 function buildMiraMats(dir) {
   // Mira (tools/export_mira.py): baked skin/lips textures share one tangent
   // normal map; eyes are per-eye textures rasterised from vertex colours;
   // flat colours are the blend's Principled bases converted to sRGB hex.
   const normalTex = texLoader.load(dir + '/mira_skin_normal.png');
-  return {
+  const m = {
     face: new THREE.MeshStandardMaterial({ map: srgbTex(dir + '/mira_skin_base.png'), normalMap: normalTex, roughness: 0.62 }),
     lips: new THREE.MeshStandardMaterial({ map: srgbTex(dir + '/mira_lips_base.png'), normalMap: normalTex, roughness: 0.5 }),
     cavity: new THREE.MeshStandardMaterial({ color: 0x450019, roughness: 0.62 }),
@@ -192,6 +242,9 @@ function buildMiraMats(dir) {
     hair3: new THREE.MeshStandardMaterial({ color: 0x7a4e2a, roughness: 0.85 }),
     skin: new THREE.MeshStandardMaterial({ color: 0xd9a988, roughness: 0.65 }),
   };
+  patchTouch(m.face); patchTouch(m.lips); patchTouch(m.brow); patchTouch(m.lash); patchTouch(m.skin);
+  patchWindHair(m.hair); patchWindHair(m.hair1); patchWindHair(m.hair2); patchWindHair(m.hair3);
+  return m;
 }
 function disposeFileMats() {
   if (!fileMats) return;
@@ -304,6 +357,7 @@ function applyParams() {
   shapeGroup.rotation.x = THREE.MathUtils.degToRad(P.nod);
   shapeGroup.rotation.y = THREE.MathUtils.degToRad(P.turn) + spinAngle;
   keyLight.intensity = 1.35 * P.light;
+  windUniforms.uWindAmp.value = (P.wind || 0) * 0.45;
   applyMorphs();
 }
 
@@ -331,6 +385,13 @@ function loadModel(key) {
       const name = (o.name || '').toLowerCase();
       const mk = matKeys.find(k => name === k || name.startsWith(k));
       o.material = mk ? mats[mk] : mats.skin;
+      if (M.mira && name.startsWith('hair')) {
+        // exporter writes (along-strand, phase) into uv; expose it as aWind for the wind shader
+        const uvA = o.geometry.getAttribute('uv');
+        if (uvA && !o.geometry.getAttribute('aWind')) {
+          o.geometry.setAttribute('aWind', new THREE.BufferAttribute(new Float32Array(uvA.array), 2));
+        }
+      }
       if (name === 'face') faceFound = true;
       const n = o.geometry.getAttribute('position').count;
       if (largest === null || n > largestN) { largest = o; largestN = n; }
@@ -350,6 +411,7 @@ function loadModel(key) {
     // Mira: frame on the head/neck mesh so the face fills the view (the long
     // hair hangs below the initial frame; zoom out to see all of it)
     fitHeight(obj, M.mira ? largest : obj);
+    updateHeadSphere(largest);
     if (largest) registerFaceMesh(largest);
     $('loading').style.display = 'none';
     applyParams();
@@ -366,6 +428,72 @@ function loadModel(key) {
 }
 loadModel('canonical');
 $('modelSel').addEventListener('change', e => loadModel(e.target.value));
+
+/* touch deform: pointer ray vs a proxy sphere around the face (cheap — no
+   mesh raycast); dragging pulls skin/hair vertices near the grab point via
+   the shared shader uniforms, releasing springs back (amp decays in the loop) */
+const headSphere = new THREE.Sphere(new THREE.Vector3(), 1);
+function updateHeadSphere(mesh) {
+  if (!mesh) return;
+  fitGroup.updateMatrixWorld(true);
+  const box = new THREE.Box3().setFromObject(mesh);
+  headSphere.center.copy(box.getCenter(new THREE.Vector3()));
+  const s = box.getSize(new THREE.Vector3());
+  headSphere.radius = Math.max(s.x, s.y) * 0.42;
+}
+let touchMode = false, deforming = false;
+const grabLocal = new THREE.Vector3();
+const deformRay = new THREE.Raycaster();
+const deformNdc = new THREE.Vector2();
+function deformRayLocal(ev) {
+  const r = renderer.domElement.getBoundingClientRect();
+  deformNdc.set(((ev.clientX - r.left) / r.width) * 2 - 1, -((ev.clientY - r.top) / r.height) * 2 + 1);
+  deformRay.setFromCamera(deformNdc, camera);
+  if (!faceMesh) return null;
+  const hit = deformRay.ray.intersectSphere(headSphere, new THREE.Vector3());
+  if (hit) return faceMesh.worldToLocal(hit.clone());
+  // missed the proxy: project onto it so an outward drag keeps pulling
+  const p = deformRay.ray.closestPointToPoint(headSphere.center, new THREE.Vector3());
+  p.sub(headSphere.center).normalize().multiplyScalar(headSphere.radius).add(headSphere.center);
+  return faceMesh.worldToLocal(p);
+}
+renderer.domElement.addEventListener('pointerdown', ev => {
+  if (!touchMode || ev.button === 2 || !faceMesh) return;
+  const r = renderer.domElement.getBoundingClientRect();
+  deformNdc.set(((ev.clientX - r.left) / r.width) * 2 - 1, -((ev.clientY - r.top) / r.height) * 2 + 1);
+  deformRay.setFromCamera(deformNdc, camera);
+  if (!deformRay.ray.intersectSphere(headSphere, new THREE.Vector3())) return; // empty space: orbit instead
+  const loc = deformRayLocal(ev);
+  if (!loc) return;
+  deforming = true;
+  controls.enabled = false;
+  grabLocal.copy(loc);
+  windUniforms.uTouchPos.value.copy(loc);
+  windUniforms.uTouchDir.value.set(0, 0, 0);
+  try { renderer.domElement.setPointerCapture(ev.pointerId); } catch (e) { /* ignore */ }
+});
+renderer.domElement.addEventListener('pointermove', ev => {
+  if (!deforming) return;
+  const loc = deformRayLocal(ev);
+  if (!loc) return;
+  const dir = loc.sub(grabLocal);
+  if (dir.length() > 0.6) dir.setLength(0.6);
+  windUniforms.uTouchDir.value.copy(dir);
+});
+function endDeform() {
+  if (!deforming) return;
+  deforming = false;
+  controls.enabled = true; // amp springs back to 0 in the render loop
+}
+renderer.domElement.addEventListener('pointerup', endDeform);
+renderer.domElement.addEventListener('pointercancel', endDeform);
+$('tgl-touch').addEventListener('change', e => {
+  touchMode = e.target.checked;
+  if (!touchMode) endDeform();
+  status(touchMode
+    ? 'Touch deform on — drag on the face or hair to pull it; let go and it springs back. Drag empty space to orbit.'
+    : 'Touch deform off — drag to orbit.');
+});
 
 /* ---------------- presets / storage / toggles ---------------- */
 $('applyPreset').addEventListener('click', () => {
@@ -403,6 +531,12 @@ const clock = new THREE.Clock();
 (function loop() {
   requestAnimationFrame(loop);
   const dt = clock.getDelta();
+  windUniforms.uTime.value = performance.now() * 0.001;
+  {
+    const target = deforming ? 1 : 0;
+    const rate = deforming ? 10 : 3.5;
+    windUniforms.uTouchAmp.value += (target - windUniforms.uTouchAmp.value) * (1 - Math.exp(-dt * rate));
+  }
   if ($('tgl-spin').checked) {
     spinAngle += dt * 0.45;
     shapeGroup.rotation.y = THREE.MathUtils.degToRad(P.turn) + spinAngle;
@@ -1482,7 +1616,7 @@ function buildHead() {
   const atlasTex = new THREE.CanvasTexture(atlas);
   atlasTex.colorSpace = THREE.SRGBColorSpace; atlasTex.anisotropy = 4;
   // bumpMap from the same photo atlas: pore/wrinkle micro-detail as surface relief
-  const faceMeshNew = new THREE.Mesh(faceGeo, new THREE.MeshStandardMaterial({ map: atlasTex, roughness: 0.68, bumpMap: atlasTex, bumpScale: 0.35 }));
+  const faceMeshNew = new THREE.Mesh(faceGeo, patchTouch(new THREE.MeshStandardMaterial({ map: atlasTex, roughness: 0.68, bumpMap: atlasTex, bumpScale: 0.35 })));
 
   // completion geometry (same proportions as the offline pipeline)
   const xs = Array.from({ length: N }, (_, i) => fused[i * 3]);
@@ -1513,6 +1647,7 @@ function buildHead() {
   headGroup = group;
   shapeGroup.add(group);
   fitHeight(group);
+  updateHeadSphere(faceMeshNew);
   registerFaceMesh(faceMeshNew);
   applyParams();
   status(`Built a new head from ${texViews.length} angle(s) (${texViews.map(v => SLOT_LABEL[v.slot]).join(', ')}) + ${denseFrames.length} dense sweep frames, densified to ${dens.faces.length} triangles. Drag to inspect.`);
