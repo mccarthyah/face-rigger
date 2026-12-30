@@ -20,3 +20,6 @@ __pycache__/
 # Parametric generator output (regenerate: python3 tools/generate_head.py)
 assets/generated/
 assets/polished/
+# Mira web export (regenerate: tools/export_mira.py + tools/export_mira_hair.py;
+# the published copy for Pages lives in docs/assets/mira/)
+assets/mira/

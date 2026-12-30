@@ -233,6 +233,17 @@ texture than the landmark atlas, baked photo highlights, simple ears.
 Next steps if pursued: per-person parameter fitting, delighted texture,
 and an ARKit-style expression rig (see `MIRA_REFERENCE.md`).
 
+## Mira reference model (web)
+
+"Mira" is a finished Blender character (Drive `blender-head` project) built
+on Blender Studio's Human Base Meshes bundle (**CC0 1.0**). A web-sized
+export of her neutral head — baked skin/eye textures, teeth/tongue/brows/
+lashes/gold hoops, and strand-thinned hair tubes — is selectable as a third
+model in the web viewer (published at `docs/assets/mira/`). Regenerate with
+`tools/export_mira.py` + `tools/export_mira_hair.py` (needs the Drive
+project + headless `bpy`; see `MIRA_REFERENCE.md`). The `.blend` sources
+stay out of the repo.
+
 ## GitHub Pages
 
 The playable web build is published at
@@ -256,10 +267,13 @@ scripts/main.gd          the whole rig: parametric head mesh, features,
                          animation, slider UI, presets, save/load
 assets/reference/        downscaled portraits the likeness was read from
 assets/reconstructed/    photo-reconstructed head mesh (face.obj + textures)
+assets/mira/             Mira CC0-base web export (gitignored — regenerate, see MIRA_REFERENCE.md)
 export_presets.cfg       Web preset (single-threaded, web_export/index.html)
 tools/export_web.sh      one-command Godot 4.8 web export
 tools/serve_web.py       static server with .wasm MIME + COOP/COEP headers
 tools/reconstruct_from_photos.py  offline multi-angle photo -> 3D head pipeline
+tools/export_mira.py     Mira_Face.blend -> baked web OBJ (needs Drive project + bpy)
+tools/export_mira_hair.py  Mira hair Curves -> thinned strand tubes (hair.obj)
 tools/sync_pages.sh      regenerate docs/ (the GitHub Pages build) from the mirror + mesh
 .github/workflows/pages.yml  deploys docs/ to GitHub Pages on push
 docs/                    GitHub Pages build (web viewer + reconstructed mesh)

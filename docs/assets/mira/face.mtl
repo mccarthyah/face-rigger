@@ -1,0 +1,76 @@
+newmtl face
+Ka 1 1 1
+Kd 1 1 1
+Ks 0.05 0.05 0.05
+Ns 24
+map_Kd mira_skin_base.png
+map_Bump mira_skin_normal.png
+newmtl lips
+Ka 1 1 1
+Kd 1 1 1
+Ks 0.05 0.05 0.05
+Ns 24
+map_Kd mira_lips_base.png
+map_Bump mira_skin_normal.png
+newmtl cavity
+Ka 0.4 0.4 0.4
+Kd 0.060 0.000 0.010
+Ks 0.05 0.05 0.05
+Ns 24
+newmtl eye_l
+Ka 0.4 0.4 0.4
+Kd 1.000 1.000 1.000
+Ks 0.05 0.05 0.05
+Ns 24
+map_Kd mira_eye_l.png
+newmtl eye_r
+Ka 0.4 0.4 0.4
+Kd 1.000 1.000 1.000
+Ks 0.05 0.05 0.05
+Ns 24
+map_Kd mira_eye_r.png
+newmtl teeth_u
+Ka 0.4 0.4 0.4
+Kd 0.620 0.530 0.420
+Ks 0.05 0.05 0.05
+Ns 24
+newmtl teeth_l
+Ka 0.4 0.4 0.4
+Kd 0.620 0.530 0.420
+Ks 0.05 0.05 0.05
+Ns 24
+newmtl tongue
+Ka 0.4 0.4 0.4
+Kd 0.350 0.060 0.060
+Ks 0.05 0.05 0.05
+Ns 24
+newmtl brow_l
+Ka 0.4 0.4 0.4
+Kd 0.046 0.017 0.009
+Ks 0.05 0.05 0.05
+Ns 24
+newmtl brow_r
+Ka 0.4 0.4 0.4
+Kd 0.046 0.017 0.009
+Ks 0.05 0.05 0.05
+Ns 24
+newmtl lash_l
+Ka 0.4 0.4 0.4
+Kd 0.030 0.011 0.006
+Ks 0.05 0.05 0.05
+Ns 24
+newmtl lash_r
+Ka 0.4 0.4 0.4
+Kd 0.030 0.011 0.006
+Ks 0.05 0.05 0.05
+Ns 24
+newmtl hoop_l
+Ka 0.4 0.4 0.4
+Kd 0.860 0.460 0.145
+Ks 0.05 0.05 0.05
+Ns 24
+newmtl hoop_r
+Ka 0.4 0.4 0.4
+Kd 0.860 0.460 0.145
+Ks 0.05 0.05 0.05
+Ns 24

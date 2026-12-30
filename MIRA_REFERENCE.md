@@ -1,11 +1,37 @@
-# Mira — reference study (no assets in this repo)
+# Mira — reference model (web export)
 
 "Mira" is an earlier Blender character project (Drive folder `blender-head`,
 a split zip): a female head/neck built from the *Human Base Meshes* bundle
-v1.4.1, finished to near-photoreal Cycles quality. **Licence: personal use
-only** — no Mira meshes, textures or scripts are copied into this
-repository. This note records what we studied and what the face-rigger
-generator adopted from it.
+v1.4.1, finished to near-photoreal Cycles quality.
+
+**Licence:** the Human Base Meshes bundle v1.4.1 is distributed by Blender
+Studio under **CC0 1.0 Universal** (no attribution required) — verified
+against the bundle's licence terms. Mira's own sculpt/rig work is the
+project author's. The source `.blend` files are **not** in this repository;
+what ships is a web-sized export derived from them (below), published to
+GitHub Pages under `docs/assets/mira/`.
+
+## Web export (`assets/mira/`, gitignored — regenerate)
+
+- `tools/export_mira.py` — neutralises the rig, bakes the procedural
+  skin/vermilion materials to textures (2048 skin albedo + tangent normal,
+  1024 lips) via the head's `UVMap`, rasterises the eyes' `Iris fibers`
+  vertex colours onto a generated spherical UV (1024 per eye), converts
+  brow/lash curves to decimated meshes, and writes grouped OBJ:
+  `face, lips, cavity, eye_l, eye_r, teeth_u, teeth_l, tongue, brow_l,
+  brow_r, lash_l, lash_r, hoop_l, hoop_r` (373,496 tris).
+- `tools/export_mira_hair.py` — the hair grooms hold ~30,730 Curves strands
+  (43–57 pts each); thinned to 2,575 strands × 12 points as 4-sided tubes
+  (radius ×4) in three shade groups (`hair.obj`, 226,600 tris).
+- The web viewer offers Mira as a third selectable model; the published
+  copy lives in `docs/assets/mira/` (regenerate with
+  `./tools/sync_pages.sh`). Preview renders:
+  `assets/mira/renders/portrait.png` (full groom) and
+  `portrait_hair.png` (the thinned web hair).
+
+Both scripts need the Drive project extracted (default
+`/tmp/blender-head/Mira_Face.blend`) and the headless `bpy` setup from
+`tools/build_bpy_stubs.sh`.
 
 ## What the project contains
 
@@ -23,7 +49,8 @@ generator adopted from it.
   by the keys (gaze follows `eyeLook*`, blink drives corrections).
   Script API in `mira_face.py` (`pose()`, `reset()`, `demo()`, presets).
 - Hair: geometry-nodes curve grooms (cascade, face framing, curls,
-  nape, hairline) — Cycles-only, does not export to web/Godot as-is.
+  nape, hairline) — Cycles-only; the web export uses thinned tubes
+  (see `tools/export_mira_hair.py`).
 - Studio setup: softbox key / sky fill / silk edge / bounce AREA lights,
   blue-hour backdrop, portrait camera (`portrait.py`).
 

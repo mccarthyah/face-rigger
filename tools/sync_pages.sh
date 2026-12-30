@@ -20,5 +20,19 @@ if [ -f assets/polished/face.obj ]; then
 else
   echo "warning: assets/polished/face.obj missing — polished model omitted from docs/" >&2
 fi
+# Mira reference model (optional; produced by tools/export_mira.py + tools/export_mira_hair.py)
+if [ -f assets/mira/face.obj ]; then
+  mkdir -p docs/assets/mira
+  cp assets/mira/face.obj assets/mira/face.mtl assets/mira/mira_skin_base.png \
+     assets/mira/mira_skin_normal.png assets/mira/mira_lips_base.png \
+     assets/mira/mira_eye_l.png assets/mira/mira_eye_r.png docs/assets/mira/
+  if [ -f assets/mira/hair.obj ]; then
+    cp assets/mira/hair.obj assets/mira/hair.mtl docs/assets/mira/
+  else
+    echo "warning: assets/mira/hair.obj missing — Mira model published bald" >&2
+  fi
+else
+  echo "warning: assets/mira/face.obj missing — Mira model omitted from docs/" >&2
+fi
 : > docs/.nojekyll
 echo "docs/ updated — commit and push to publish via GitHub Pages."

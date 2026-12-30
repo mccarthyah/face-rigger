@@ -152,10 +152,12 @@ function hairCanvasTexture() {
   return t;
 }
 const skinMat = new THREE.MeshStandardMaterial({ color: 0xd9a988, roughness: 0.72 });
-/* selectable built-in models: photo reconstruction vs generated+polished */
+/* selectable built-in models: photo reconstruction vs generated+polished vs Mira */
 const MODELS = {
   canonical: { dir: 'assets/reconstructed', skin: 0xd9a988, fallback: ['face', 'hair', 'skin', 'skin', 'eye'] },
   polished:  { dir: 'assets/polished', skin: 0xa2746c, fallback: ['face', 'hair', 'skin', 'eye', 'socket'] },
+  mira:      { dir: 'assets/mira', skin: 0xd9a988, mira: true, extras: ['hair.obj'],
+               fallback: ['face', 'lips', 'cavity', 'eye_l', 'eye_r', 'teeth', 'tongue', 'brow', 'lash', 'hoop', 'skin', 'hair2'] },
 };
 let currentModel = 'canonical';
 let fileMats = null;
@@ -168,14 +170,37 @@ function buildFileMats(dir, skinColor) {
     socket: new THREE.MeshStandardMaterial({ color: 0x2a1d16, roughness: 0.95 }),
   };
 }
+function buildMiraMats(dir) {
+  // Mira (tools/export_mira.py): baked skin/lips textures share one tangent
+  // normal map; eyes are per-eye textures rasterised from vertex colours;
+  // flat colours are the blend's Principled bases converted to sRGB hex.
+  const normalTex = texLoader.load(dir + '/mira_skin_normal.png');
+  return {
+    face: new THREE.MeshStandardMaterial({ map: srgbTex(dir + '/mira_skin_base.png'), normalMap: normalTex, roughness: 0.62 }),
+    lips: new THREE.MeshStandardMaterial({ map: srgbTex(dir + '/mira_lips_base.png'), normalMap: normalTex, roughness: 0.5 }),
+    cavity: new THREE.MeshStandardMaterial({ color: 0x450019, roughness: 0.62 }),
+    eye_l: new THREE.MeshStandardMaterial({ map: srgbTex(dir + '/mira_eye_l.png'), roughness: 0.22 }),
+    eye_r: new THREE.MeshStandardMaterial({ map: srgbTex(dir + '/mira_eye_r.png'), roughness: 0.22 }),
+    teeth: new THREE.MeshStandardMaterial({ color: 0xcec0ad, roughness: 0.34 }),
+    tongue: new THREE.MeshStandardMaterial({ color: 0xa04545, roughness: 0.42 }),
+    brow: new THREE.MeshStandardMaterial({ color: 0x3d2318, roughness: 0.56 }),
+    lash: new THREE.MeshStandardMaterial({ color: 0x301b12, roughness: 0.53 }),
+    hoop: new THREE.MeshStandardMaterial({ color: 0xefb56a, metalness: 1.0, roughness: 0.22 }),
+    hair: new THREE.MeshStandardMaterial({ color: 0x4a2c17, roughness: 0.85 }),
+    hair1: new THREE.MeshStandardMaterial({ color: 0x2e1a0e, roughness: 0.9 }),
+    hair2: new THREE.MeshStandardMaterial({ color: 0x4a2c17, roughness: 0.85 }),
+    hair3: new THREE.MeshStandardMaterial({ color: 0x6b4426, roughness: 0.85 }),
+    skin: new THREE.MeshStandardMaterial({ color: 0xd9a988, roughness: 0.65 }),
+  };
+}
 function disposeFileMats() {
   if (!fileMats) return;
   for (const m of Object.values(fileMats)) { if (m.map) m.map.dispose(); m.dispose(); }
   fileMats = null;
 }
 
-function fitHeight(obj) {
-  const box = new THREE.Box3().setFromObject(obj);
+function fitHeight(obj, fitObj) {
+  const box = new THREE.Box3().setFromObject(fitObj || obj);
   const size = box.getSize(new THREE.Vector3());
   const center = box.getCenter(new THREE.Vector3());
   const s = 2.05 / Math.max(size.y, 1e-6);
@@ -282,27 +307,34 @@ function applyParams() {
   applyMorphs();
 }
 
-/* load a built-in model (photo reconstruction or generated+polished) */
+/* load a built-in model (photo reconstruction / generated+polished / Mira) */
 function loadModel(key) {
   const M = MODELS[key];
   if (!M) return;
   currentModel = key;
-  const mats = buildFileMats(M.dir, M.skin);
+  const mats = M.mira ? buildMiraMats(M.dir) : buildFileMats(M.dir, M.skin);
   $('loading').style.display = '';
   $('loading').textContent = 'Loading ' + M.dir + '/face.obj …';
-  new OBJLoader().load(M.dir + '/face.obj', obj => {
+  new OBJLoader().load(M.dir + '/face.obj', async obj => {
+    if (M.extras) { // extra OBJ files merged into the same group (Mira hair)
+      for (const ex of M.extras) {
+        try { obj.add(await new OBJLoader().loadAsync(M.dir + '/' + ex)); }
+        catch (e) { console.warn('extra model file failed:', ex, e); }
+      }
+    }
+    // material by group name: longest key that equals or prefixes the name
+    // (Mira: eye_l, teeth_u, brow_r, hair1…; canonical/polished: face, eye…)
+    const matKeys = Object.keys(mats).sort((a, b) => b.length - a.length);
     let largest = null, largestN = -1, faceFound = false;
     obj.traverse(o => {
       if (!o.isMesh) return;
       const name = (o.name || '').toLowerCase();
-      if (name.includes('socket')) o.material = mats.socket;
-      else if (name.includes('eye')) o.material = mats.eye;
-      else if (name.includes('hair')) o.material = mats.hair;
-      else if (name.includes('face')) { o.material = mats.face; faceFound = true; }
-      else o.material = mats.skin;
+      const mk = matKeys.find(k => name === k || name.startsWith(k));
+      o.material = mk ? mats[mk] : mats.skin;
+      if (name === 'face') faceFound = true;
       const n = o.geometry.getAttribute('position').count;
       if (largest === null || n > largestN) { largest = o; largestN = n; }
-      if (name.includes('face')) largest = o;
+      if (name === 'face') largest = o;
     });
     if (!faceFound && largest) { // single mesh with material groups
       largest.material = M.fallback.map(s => mats[s]);
@@ -315,13 +347,17 @@ function loadModel(key) {
     fileMats = mats;
     headGroup = obj;
     shapeGroup.add(obj);
-    fitHeight(obj);
+    // Mira: frame on the head/neck mesh so the face fills the view (the long
+    // hair hangs below the initial frame; zoom out to see all of it)
+    fitHeight(obj, M.mira ? largest : obj);
     if (largest) registerFaceMesh(largest);
     $('loading').style.display = 'none';
     applyParams();
-    status(key === 'polished'
-      ? 'Generated + Blender-polished head — complete cranium/ears/neck, photo texture. Drag to orbit.'
-      : 'Reconstructed head loaded — drag to orbit. Use the camera panel to rebuild from your own angles.');
+    status(key === 'mira'
+      ? 'Mira — Blender Studio base mesh (CC0), baked skin/eyes, thinned strand hair. Drag to orbit.'
+      : key === 'polished'
+        ? 'Generated + Blender-polished head — complete cranium/ears/neck, photo texture. Drag to orbit.'
+        : 'Reconstructed head loaded — drag to orbit. Use the camera panel to rebuild from your own angles.');
   }, undefined, err => {
     console.error(err);
     $('loading').textContent = 'Could not load ' + M.dir + '/face.obj — serve over HTTP (e.g. python3 tools/serve_web.py).';
