@@ -11,5 +11,14 @@ cp assets/reference/portrait_front.jpg docs/assets/reference/
 cp assets/reconstructed/face.obj assets/reconstructed/texture.jpg \
    assets/reconstructed/hair_texture.png assets/reconstructed/face.mtl \
    assets/reconstructed/eyeball_texture.png docs/assets/reconstructed/
+# generated + Blender-polished head (optional; produced by tools/generate_head.py + tools/blender_polish.py)
+if [ -f assets/polished/face.obj ]; then
+  mkdir -p docs/assets/polished
+  cp assets/polished/face.obj assets/polished/texture.jpg \
+     assets/polished/hair_texture.png assets/polished/face.mtl \
+     assets/polished/eyeball_texture.png docs/assets/polished/
+else
+  echo "warning: assets/polished/face.obj missing — polished model omitted from docs/" >&2
+fi
 : > docs/.nojekyll
 echo "docs/ updated — commit and push to publish via GitHub Pages."

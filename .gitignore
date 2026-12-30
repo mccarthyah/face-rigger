@@ -19,3 +19,4 @@ __pycache__/
 
 # Parametric generator output (regenerate: python3 tools/generate_head.py)
 assets/generated/
+assets/polished/

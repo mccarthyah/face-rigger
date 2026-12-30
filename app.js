@@ -152,9 +152,27 @@ function hairCanvasTexture() {
   return t;
 }
 const skinMat = new THREE.MeshStandardMaterial({ color: 0xd9a988, roughness: 0.72 });
-const hairMatFile = new THREE.MeshStandardMaterial({ map: srgbTex('assets/reconstructed/hair_texture.png'), roughness: 0.92 });
-const faceMatFile = new THREE.MeshStandardMaterial({ map: srgbTex('assets/reconstructed/texture.jpg'), roughness: 0.68 });
-const eyeMatFile = new THREE.MeshStandardMaterial({ map: srgbTex('assets/reconstructed/eyeball_texture.png'), roughness: 0.5 });
+/* selectable built-in models: photo reconstruction vs generated+polished */
+const MODELS = {
+  canonical: { dir: 'assets/reconstructed', skin: 0xd9a988, fallback: ['face', 'hair', 'skin', 'skin', 'eye'] },
+  polished:  { dir: 'assets/polished', skin: 0xa2746c, fallback: ['face', 'hair', 'skin', 'eye', 'socket'] },
+};
+let currentModel = 'canonical';
+let fileMats = null;
+function buildFileMats(dir, skinColor) {
+  return {
+    face: new THREE.MeshStandardMaterial({ map: srgbTex(dir + '/texture.jpg'), roughness: 0.68 }),
+    hair: new THREE.MeshStandardMaterial({ map: srgbTex(dir + '/hair_texture.png'), roughness: 0.92 }),
+    eye: new THREE.MeshStandardMaterial({ map: srgbTex(dir + '/eyeball_texture.png'), roughness: 0.5 }),
+    skin: new THREE.MeshStandardMaterial({ color: skinColor, roughness: 0.72 }),
+    socket: new THREE.MeshStandardMaterial({ color: 0x2a1d16, roughness: 0.95 }),
+  };
+}
+function disposeFileMats() {
+  if (!fileMats) return;
+  for (const m of Object.values(fileMats)) { if (m.map) m.map.dispose(); m.dispose(); }
+  fileMats = null;
+}
 
 function fitHeight(obj) {
   const box = new THREE.Box3().setFromObject(obj);
@@ -264,35 +282,54 @@ function applyParams() {
   applyMorphs();
 }
 
-/* load the prebuilt reconstruction */
-new OBJLoader().load('assets/reconstructed/face.obj', obj => {
-  let largest = null, largestN = -1, faceFound = false;
-  obj.traverse(o => {
-    if (!o.isMesh) return;
-    const name = (o.name || '').toLowerCase();
-    if (name.includes('eye')) o.material = eyeMatFile;
-    else if (name.includes('hair')) o.material = hairMatFile;
-    else if (name.includes('face')) { o.material = faceMatFile; faceFound = true; }
-    else o.material = skinMat;
-    const n = o.geometry.getAttribute('position').count;
-    if (largest === null || n > largestN) { largest = o; largestN = n; }
-    if (name.includes('face')) largest = o;
+/* load a built-in model (photo reconstruction or generated+polished) */
+function loadModel(key) {
+  const M = MODELS[key];
+  if (!M) return;
+  currentModel = key;
+  const mats = buildFileMats(M.dir, M.skin);
+  $('loading').style.display = '';
+  $('loading').textContent = 'Loading ' + M.dir + '/face.obj …';
+  new OBJLoader().load(M.dir + '/face.obj', obj => {
+    let largest = null, largestN = -1, faceFound = false;
+    obj.traverse(o => {
+      if (!o.isMesh) return;
+      const name = (o.name || '').toLowerCase();
+      if (name.includes('socket')) o.material = mats.socket;
+      else if (name.includes('eye')) o.material = mats.eye;
+      else if (name.includes('hair')) o.material = mats.hair;
+      else if (name.includes('face')) { o.material = mats.face; faceFound = true; }
+      else o.material = mats.skin;
+      const n = o.geometry.getAttribute('position').count;
+      if (largest === null || n > largestN) { largest = o; largestN = n; }
+      if (name.includes('face')) largest = o;
+    });
+    if (!faceFound && largest) { // single mesh with material groups
+      largest.material = M.fallback.map(s => mats[s]);
+    }
+    if (headGroup) {
+      shapeGroup.remove(headGroup);
+      headGroup.traverse(o => { if (o.geometry) o.geometry.dispose(); });
+    }
+    disposeFileMats();
+    fileMats = mats;
+    headGroup = obj;
+    shapeGroup.add(obj);
+    fitHeight(obj);
+    if (largest) registerFaceMesh(largest);
+    $('loading').style.display = 'none';
+    applyParams();
+    status(key === 'polished'
+      ? 'Generated + Blender-polished head — complete cranium/ears/neck, photo texture. Drag to orbit.'
+      : 'Reconstructed head loaded — drag to orbit. Use the camera panel to rebuild from your own angles.');
+  }, undefined, err => {
+    console.error(err);
+    $('loading').textContent = 'Could not load ' + M.dir + '/face.obj — serve over HTTP (e.g. python3 tools/serve_web.py).';
+    status('OBJ load failed. Serve the folder over HTTP.', true);
   });
-  if (!faceFound && largest) { // single mesh with material groups (face, hair, ears, neck)
-    largest.material = [faceMatFile, hairMatFile, skinMat, skinMat, eyeMatFile];
-  }
-  headGroup = obj;
-  shapeGroup.add(obj);
-  fitHeight(obj);
-  if (largest) registerFaceMesh(largest);
-  $('loading').style.display = 'none';
-  applyParams();
-  status('Reconstructed head loaded — drag to orbit. Use the camera panel to rebuild from your own angles.');
-}, undefined, err => {
-  console.error(err);
-  $('loading').textContent = 'Could not load assets/reconstructed/face.obj — serve over HTTP (e.g. python3 tools/serve_web.py).';
-  status('OBJ load failed. Serve the folder over HTTP.', true);
-});
+}
+loadModel('canonical');
+$('modelSel').addEventListener('change', e => loadModel(e.target.value));
 
 /* ---------------- presets / storage / toggles ---------------- */
 $('applyPreset').addEventListener('click', () => {

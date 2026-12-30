@@ -219,14 +219,19 @@ as the reconstruction. Output mirrors the canonical assets
 (`assets/generated/`, gitignored — regenerate with
 `python3 tools/generate_head.py`).
 
-Status: v1. Complete and recognisable, but the face follows canon
-proportions rather than a fitted likeness, texture is softer than the
-landmark atlas, and photo specular highlights can bake in. Next steps if
-pursued: per-person parameter fitting against landmarks/silhouettes,
-higher-res/delighted texture, and loader audits (material groups) in the
-web viewer and Godot before replacing the canonical build. Blender is
-not required for this route; the `bpy` wheel is available from PyPI if a
-sculpted template or Cycles previews are wanted later.
+Status: v2. Complete and recognisable, with the back-of-head lid-cut bug
+fixed (front-hemisphere test), a radix dip + narrower bridge in the nose
+profile, fuller globes (0.50E) over smaller lid openings with dark socket
+backdrops, sculpted ear rims, a curved hairline with texture-band cleanup,
+and shirt/scrubs sampling guards in the painter. `tools/blender_polish.py`
+adds the Blender pass (densify + Cycles judgement renders +
+`head_polished.blend`; see `tools/build_bpy_stubs.sh` for the headless
+sandbox setup) and exports `assets/polished/`, which the web viewer can
+toggle to via the Model selector (also published to GitHub Pages).
+Remaining gaps: canon proportions rather than a fitted likeness, softer
+texture than the landmark atlas, baked photo highlights, simple ears.
+Next steps if pursued: per-person parameter fitting, delighted texture,
+and an ARKit-style expression rig (see `MIRA_REFERENCE.md`).
 
 ## GitHub Pages
 

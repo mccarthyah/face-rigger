@@ -90,12 +90,13 @@ def surface_points(phi, y):
         return np.exp(-(dx / sx) ** 2 - (dy / sy) ** 2)
 
     zb = np.zeros_like(x)
-    zb -= 0.170 * G(x, 0.065, y - 0.08, 0.200) * front_w          # nose bridge
-    zb -= 0.240 * G(x, 0.115, y - 0.30, 0.085) * front_w          # nose tip
+    zb -= 0.170 * G(x, 0.050, y - 0.19, 0.085) * front_w          # nose bridge
+    zb -= 0.200 * G(x, 0.088, y - 0.285, 0.060) * front_w         # nose tip
+    zb += 0.035 * G(x, 0.090, y + 0.04, 0.050) * front_w          # radix dip (brow->bridge)
     zb += 0.045 * G(x, 0.090, y - 0.41, 0.050) * front_w          # under-nose tuck
     zb -= 0.035 * G(x, 0.340, y + 0.16, 0.070) * front_w          # brow ridge
-    for sx in (-0.24, 0.24):
-        zb += 0.075 * G(x - sx, 0.170, y, 0.110) * front_w        # eye sockets
+    for sx in (-0.27, 0.27):
+        zb += 0.085 * G(x - sx, 0.180, y, 0.110) * front_w        # eye sockets
     zb -= 0.022 * G(x, 0.190, y - 0.545, 0.055) * front_w         # lips
     zb += 0.014 * G(x, 0.170, y - 0.578, 0.016) * front_w         # mouth crease
     zb -= 0.035 * G(x, 0.160, y - 0.780, 0.090) * front_w         # chin
@@ -104,8 +105,10 @@ def surface_points(phi, y):
 
 
 def hairline_y(phi):
-    """Hairline height by angle: -0.62 at front hairline, +0.45 at nape."""
-    return -0.065 + 0.515 * np.cos(phi)
+    """Hairline height by angle: -0.60 at front centre, -0.315 at the sides
+    (temple hair ends above the brow line), +0.45 at the nape. The cos(2phi)
+    term breaks the dead-straight v1 hairline."""
+    return -0.195 + 0.525 * np.cos(phi) + 0.120 * np.cos(2 * phi)
 
 
 def _pt(phi, y):
@@ -129,7 +132,7 @@ def align_points():
     ]
 
 
-def build_mesh(rings_n=150, segs=168):
+def build_mesh(rings_n=180, segs=190):
     """Ring grid + pole/cap fans in generator frame. Returns verts, faces,
     uvs, hairiness (per-vertex 0..1) — before alignment transform."""
     ys = np.linspace(-0.845, Y_BOT - 0.02, rings_n)
@@ -163,14 +166,18 @@ def build_mesh(rings_n=150, segs=168):
         faces.append((cap_i, idx(rings_n - 1, j), idx(rings_n - 1, j + 1)))
     # lid-opening cut (generator frame; eye width ~0.22 fw by the five-eye rule)
     E = 0.22
-    openings = [(0.24, 0.06 * E, 0.47 * E, 0.13 * E), (-0.24, 0.06 * E, 0.47 * E, 0.13 * E)]
+    openings = [(0.27, 0.03 * E, 0.40 * E, 0.11 * E), (-0.27, 0.03 * E, 0.40 * E, 0.11 * E)]
     kept = []
     for f in faces:
         c = verts[list(f)].mean(axis=0)
-        if c[1] < 0.35:  # only near the eyes can the ellipses apply
+        # front hemisphere only (z below the centre depth at this height):
+        # a pure (x, y) test also punched holes in the back of the head at
+        # eye height (v1 bug, visible in the Cycles back render)
+        zc = float(_cz(np.clip(c[1], _ky[0], _ky[-1])))
+        if c[1] < 0.35 and c[2] < zc - 0.05:
             drop = False
             for (ox, oy, OA, OB) in openings:
-                if ((c[0] - ox) / OA) ** 2 + ((c[1] - oy) / OB) ** 2 < 0.90 * 0.90:
+                if ((c[0] - ox) / OA) ** 2 + ((c[1] - oy) / OB) ** 2 < 0.84 * 0.84:
                     drop = True; break
             if drop:
                 continue
@@ -273,6 +280,11 @@ def paint_texture(views, ref, s, Rmat, t, TW=1024, TH=512):
         img = np.asarray(view["img"].convert("RGB")).astype(np.float64)
         col, valid = _bilinear(img, pxy[..., 0], pxy[..., 1])
         w = (facing ** 2) * valid
+        # distrust sage-green samples (scrubs/shirt bleeding onto jaw-side
+        # texels via affine projection past the silhouette): skin and hair
+        # in these photos always have R > G
+        sage = col[..., 1] > col[..., 0] * 1.03
+        w = w * np.where(sage, 0.12, 1.0)
         acc += col * w[..., None]
         wsum += w
     covered = wsum > 1e-6
@@ -286,9 +298,26 @@ def paint_texture(views, ref, s, Rmat, t, TW=1024, TH=512):
     # average colours: hair region (covered texels only), skin region
     hair_mask = Yv < hairline_y(PHI)
     hair_cov = hair_mask & covered
-    skin_cov = (~hair_mask) & covered & (n_ref[..., 2] < -0.70)
+    skin_cov = (~hair_mask) & covered & (n_ref[..., 2] < -0.70) & (Yv < 0.75)
     hair_rgb = out[hair_cov].mean(axis=0) if hair_cov.sum() > 100 else np.array([92., 70., 52.])
     skin_rgb = out[skin_cov].mean(axis=0) if skin_cov.sum() > 100 else np.array([214., 168., 140.])
+    # under-chin/neck texels often sample shirt/scrubs from the photos:
+    # pull the neck band toward the measured skin tone
+    # below-jaw band toward skin tone (kills shirt/scrubs samples), but
+    # protect the front chin/goatee where the photo texture is wanted
+    frontness = np.clip((-np.cos(PHI) - 0.55) / 0.45, 0, 1)
+    chin_guard = frontness * np.clip((1.02 - Yv) / 0.18, 0, 1)
+    neck_w = np.clip((Yv - 0.48) / 0.18, 0, 1) * (1.0 - 0.9 * chin_guard)
+    out = out * (1.0 - neck_w[..., None]) + skin_rgb[None, None, :] * neck_w[..., None]
+    # texels just below the hairline often sample photo hair/caps: clean band
+    hl = hairline_y(PHI)
+    _t = np.clip((Yv - hl - 0.10) / 0.10, 0, 1)
+    band_w = (1.0 - _t * _t * (3 - 2 * _t)) * (Yv >= hl)
+    out = out * (1.0 - band_w[..., None]) + skin_rgb[None, None, :] * band_w[..., None]
+    # uncovered skin texels (nearest-filled) can carry shirt colours
+    # (back of neck): pull them toward the measured skin tone
+    fill_w = ((~covered) & (~hair_mask) & (Yv > 0.30)).astype(np.float64) * 0.75
+    out = out * (1.0 - fill_w[..., None]) + skin_rgb[None, None, :] * fill_w[..., None]
     img = Image.fromarray(np.clip(out, 0, 255).astype(np.uint8))
     return img, hair_rgb, skin_rgb, float(covered.mean())
 
@@ -296,13 +325,17 @@ def paint_texture(views, ref, s, Rmat, t, TW=1024, TH=512):
 def make_hair_texture(hair_rgb, path, S=512):
     rng = np.random.default_rng(41)
     col_streak = rng.random(S)
-    # smooth the streak profile a little
+    # smooth the streak profile (two passes: soft strand clumps, not stripes)
     k = np.array([0.25, 0.5, 0.25])
-    col_streak = np.convolve(np.pad(col_streak, 1, mode="wrap"), k, mode="valid")
-    yy, xx = np.mgrid[0:S, 0:S]
-    t = np.clip(col_streak[xx] * 0.55 + rng.random((S, S)) * 0.55 - 0.12, 0, 1)
-    dk = np.maximum(hair_rgb * 0.42, 16)
-    lt = np.minimum(hair_rgb * 1.7, 240)
+    for _ in range(2):
+        col_streak = np.convolve(np.pad(col_streak, 1, mode="wrap"), k, mode="valid")
+    # low-frequency 2D mottle so the streaks break up along their length
+    low = np.asarray(Image.fromarray((rng.random((S // 8, S // 8)) * 255).astype(np.uint8))
+                     .resize((S, S), Image.BILINEAR), dtype=np.float64) / 255.0
+    t = np.clip(col_streak[np.arange(S)[None, :]] * 0.30 + low * 0.45
+                + rng.random((S, S)) * 0.35 - 0.10, 0, 1)
+    dk = np.maximum(hair_rgb * 0.50, 16)
+    lt = np.minimum(hair_rgb * 1.55, 240)
     arr = dk[None, None, :] + (lt - dk)[None, None, :] * t[..., None]
     arr = np.clip(arr * (0.92 + 0.16 * rng.random((S, S, 1))), 0, 255)
     Image.fromarray(arr.astype(np.uint8)).save(path)
@@ -313,7 +346,9 @@ def eyeball_specs_from_ref(ref_pts):
     for eye in R.EYE_DEFS:
         CI, CO, IC = ref_pts[eye["inner"]], ref_pts[eye["outer"]], ref_pts[eye["iris"]]
         E = float(np.linalg.norm((CO - CI)[:2])) or 1e-6
-        Rr = 0.35 * E
+        # generator-only: a fuller globe (0.50E) overlaps the lid opening rim
+        # on all sides; the canonical pipeline keeps its own 0.35E carve specs
+        Rr = 0.50 * E
         lid_z = float(np.mean([ref_pts[li][2] for li in eye["lids"]]))
         center = np.array([IC[0], IC[1], lid_z - 0.03 * E + Rr])
         iris_r = float(np.mean([np.linalg.norm((ref_pts[ri] - IC)[:2]) for ri in eye["iris_ring"]]))
@@ -327,7 +362,7 @@ def eyeball_specs_from_ref(ref_pts):
     return specs
 
 
-def generate(image_paths, out_dir, rings_n=150, segs=168):
+def generate(image_paths, out_dir, rings_n=180, segs=190):
     os.makedirs(out_dir, exist_ok=True)
     views = R.detect_views(image_paths)
     if not views:
@@ -362,8 +397,23 @@ def generate(image_paths, out_dir, rings_n=150, segs=168):
     # ears (generator frame -> aligned)
     ear_parts = []
     for sgn in (-1, 1):
-        ev, ef = R.ellipsoid(sgn * 0.535, 0.03, 0.12, 0.045, 0.165, 0.095, seg=20, rings=14)
-        ev = R._sim_apply(np.array(ev, dtype=float), s, Rmat, t)
+        ev, ef = R.ellipsoid(sgn * 0.545, 0.05, 0.11, 0.050, 0.195, 0.100, seg=20, rings=14)
+        ev = np.array(ev, dtype=float)
+        cen_e = ev.mean(axis=0)
+        # sculpted rim + bowl on the outer face (a plain ellipsoid read as a
+        # flat sticker in profile)
+        rel0 = ev - cen_e
+        r_yz = np.sqrt((rel0[:, 1] / 0.195) ** 2 + (rel0[:, 2] / 0.100) ** 2)
+        nx = rel0[:, 0] / 0.050
+        rim = 0.014 * np.exp(-((r_yz - 0.72) / 0.16) ** 2) - 0.011 * np.exp(-((r_yz / 0.38) ** 2))
+        ev = ev + np.stack([sgn * rim * np.clip(0.5 + 0.5 * nx * sgn, 0, 1),
+                            np.zeros(len(ev)), np.zeros(len(ev))], axis=1)
+        ca, sa = np.cos(-0.10), np.sin(-0.10)   # ear top tips slightly back
+        rel = ev - cen_e
+        ry = rel[:, 1] * ca - rel[:, 2] * sa
+        rz = rel[:, 1] * sa + rel[:, 2] * ca
+        ev = cen_e + np.stack([rel[:, 0], ry, rz], axis=1)
+        ev = R._sim_apply(ev, s, Rmat, t)
         ef = ensure_outward(ev, ef, ev.mean(axis=0))
         ear_parts.append((ev, ef))
 
@@ -376,6 +426,20 @@ def generate(image_paths, out_dir, rings_n=150, segs=168):
     for sp in specs:
         ev, ef, eu = R.eyeball_sphere(sp)
         eye_parts.append((np.array(ev, dtype=float), ef, np.array(eu, dtype=float)))
+    # dark socket backdrops centred on the lid openings (mapped), just
+    # behind the globes: residual rim gaps read as shadow, not see-through
+    socket_parts = []
+    for sgn, sp in zip((-1, 1), specs):
+        oc_gen = _pt_at_x(0.03 * 0.22, sgn * 0.27)
+        oc = R._sim_apply(np.array([oc_gen]), s, Rmat, t)[0]
+        sp2 = dict(sp)
+        # deep enough that the backdrop never pokes through the dented
+        # socket skin (v1 at +0.15R showed as dark crescents on the cheek)
+        sp2["center"] = np.array([oc[0], oc[1], sp["center"][2] + 0.60 * sp["R"]])
+        sp2["R"] = sp["R"] * 1.05
+        sp2["iris_frac"] = 0.0
+        ev, ef, eu = R.eyeball_sphere(sp2)
+        socket_parts.append((np.array(ev, dtype=float), ef, np.array(eu, dtype=float)))
 
     # ---- write OBJ/MTL -------------------------------------------------------
     kd_skin = " ".join(f"{min(c * 1.12, 255) / 255:.3f}" for c in skin_rgb)
@@ -384,6 +448,7 @@ def generate(image_paths, out_dir, rings_n=150, segs=168):
         f.write("newmtl hair\nKa 1 1 1\nKd 1 1 1\nKs 0.02 0.02 0.02\nNs 8\nmap_Kd hair_texture.png\n")
         f.write(f"newmtl skin\nKa 0.4 0.4 0.4\nKd {kd_skin}\nKs 0.05 0.05 0.05\nNs 24\n")
         f.write("newmtl eyeball\nKa 1 1 1\nKd 1 1 1\nKs 0.1 0.1 0.1\nNs 32\nmap_Kd eyeball_texture.png\n")
+        f.write("newmtl socket\nKa 0.02 0.015 0.012\nKd 0.05 0.035 0.03\nKs 0.0 0.0 0.0\nNs 8\n")
 
     V, VT, VN = [], [], []   # (verts, uvs-or-None, normals)
     V.append(verts); VT.append(uvs); VN.append(normals)
@@ -391,6 +456,10 @@ def generate(image_paths, out_dir, rings_n=150, segs=168):
         V.append(ev); VT.append(np.full((len(ev), 2), 0.5))
         VN.append(vertex_normals(ev, ef))
     for ev, ef, eu in eye_parts:
+        evn = (ev - ev.mean(axis=0))
+        ln = np.linalg.norm(evn, axis=1, keepdims=True)
+        V.append(ev); VT.append(eu); VN.append(evn / np.maximum(ln, 1e-9))
+    for ev, ef, eu in socket_parts:
         evn = (ev - ev.mean(axis=0))
         ln = np.linalg.norm(evn, axis=1, keepdims=True)
         V.append(ev); VT.append(eu); VN.append(evn / np.maximum(ln, 1e-9))
@@ -433,6 +502,9 @@ def generate(image_paths, out_dir, rings_n=150, segs=168):
         for (ev, ef, eu) in eye_parts:
             emit("eyeballs", "eyeball", ef, base + 1, base + 1, base + 1)
             base += len(ev)
+        for (ev, ef, eu) in socket_parts:
+            emit("socket", "socket", ef, base + 1, base + 1, base + 1)
+            base += len(ev)
 
     report = {
         "generator": "parametric ring sections + sculpt bumps (v1)",
@@ -454,8 +526,8 @@ def main():
     ap = argparse.ArgumentParser(description="Parametric head generator (own 3D data, photo-textured)")
     ap.add_argument("images", nargs="*", help="Photos at different angles; defaults to assets/reference/*.jpg")
     ap.add_argument("--out", default=None, help="Output folder (default: <repo>/assets/generated)")
-    ap.add_argument("--rings", type=int, default=150)
-    ap.add_argument("--segs", type=int, default=168)
+    ap.add_argument("--rings", type=int, default=180)
+    ap.add_argument("--segs", type=int, default=190)
     args = ap.parse_args()
     repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     images = args.images or sorted(
