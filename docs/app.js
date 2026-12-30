@@ -108,18 +108,41 @@ function srgbTex(url) {
   t.anisotropy = 4;
   return t;
 }
+function sampleHairTint() {
+  // average hair colour from the back/top orbit frames (central region,
+  // skipping bright background and strongly saturated skin pixels)
+  if (!orbitCaps.size) return null;
+  const tc = document.createElement('canvas'); tc.width = tc.height = 96;
+  const tg = tc.getContext('2d', { willReadFrequently: true });
+  let r = 0, g = 0, b = 0, n = 0;
+  for (const fr of orbitCaps.values()) {
+    tg.clearRect(0, 0, 96, 96);
+    tg.drawImage(fr.canvas, fr.W * 0.25, fr.H * 0.15, fr.W * 0.5, fr.H * 0.5, 0, 0, 96, 96);
+    const d = tg.getImageData(0, 0, 96, 96).data;
+    for (let i = 0; i < d.length; i += 16) {
+      const R = d[i], G = d[i + 1], B = d[i + 2];
+      const lum = 0.299 * R + 0.587 * G + 0.114 * B;
+      if (lum > 205 || Math.max(R, G, B) - Math.min(R, G, B) > 90) continue;
+      r += R; g += G; b += B; n++;
+    }
+  }
+  return n > 40 ? [r / n, g / n, b / n] : null;
+}
 function hairCanvasTexture() {
   const c = document.createElement('canvas'); c.width = c.height = 256;
   const g = c.getContext('2d');
   const img = g.createImageData(256, 256);
   const rng = (() => { let s = 4101; return () => (s = (s * 16807) % 2147483647) / 2147483647; })();
+  const tint = sampleHairTint();
+  const dk = tint ? tint.map(v => Math.max(18, v * 0.45)) : [84, 64, 48];
+  const lt = tint ? tint.map(v => Math.min(238, v * 1.65)) : [214, 214, 208];
   const streak = Array.from({ length: 256 }, () => rng());
   for (let y = 0; y < 256; y++) for (let x = 0; x < 256; x++) {
     const t = Math.min(1, Math.max(0, streak[y] * 0.45 + rng() * 0.65 - 0.15));
     const i = (y * 256 + x) * 4;
-    img.data[i] = 84 + (214 - 84) * t;
-    img.data[i + 1] = 64 + (214 - 64) * t;
-    img.data[i + 2] = 48 + (208 - 48) * t;
+    img.data[i] = dk[0] + (lt[0] - dk[0]) * t;
+    img.data[i + 1] = dk[1] + (lt[1] - dk[1]) * t;
+    img.data[i + 2] = dk[2] + (lt[2] - dk[2]) * t;
     img.data[i + 3] = 255;
   }
   g.putImageData(img, 0, 0);
@@ -324,7 +347,7 @@ applyParams();
 const video = $('cam');
 let camStream = null, faceMeshSolver = null, solverBusy = false;
 let latestLM = null, latestYaw = null, latestPitch = null, latestSlot = null;
-const SLOT_LABEL = { front: 'Front', right45: 'Right 45°', left45: 'Left 45°', rightProfile: 'Right profile', leftProfile: 'Left profile', faceUp: 'Face up', faceDown: 'Face down' };
+const SLOT_LABEL = { front: 'Front', right45: 'Right 45°', left45: 'Left 45°', rightProfile: 'Right profile', leftProfile: 'Left profile', faceUp: 'Face up', faceDown: 'Face down', crown: 'Crown (top)', backRight: 'Back right 135°', back: 'Back of head', backLeft: 'Back left 135°' };
 const captures = new Map(); // slot -> {canvas, pts:Float32Array, W, H, yaw, pitch}
 // dense sweep frames: every few degrees of head movement while recording or
 // auto-capturing; fused into the geometry at build time (texture still comes
@@ -332,6 +355,39 @@ const captures = new Map(); // slot -> {canvas, pts:Float32Array, W, H, yaw, pit
 const denseFrames = [];
 const DENSE_CAP = 160;
 let lastDenseAt = 0, lastDenseYaw = null, lastDensePitch = null, denseFullWarned = false;
+// full-orbit extras: back-of-head frames have no face to track, so they are
+// grabbed on a timer once the head turns past profile (used for hair colour)
+const orbitCaps = new Map(); // slot -> {canvas, W, H, sharpness}
+let fullOrbit = false;
+let lastTrackedAt = 0, lastTrackedYaw = null, prevTrackedYaw = null, lastOrbitAt = 0;
+let stillResolver = null, importBusy = false;
+function orbitSeqSlots() {
+  const dir = (lastTrackedYaw !== null && prevTrackedYaw !== null) ? Math.sign(lastTrackedYaw - prevTrackedYaw) : 0;
+  return dir > 0 ? ['backLeft', 'back', 'backRight'] : ['backRight', 'back', 'backLeft'];
+}
+function nextOrbitSlot() { return orbitSeqSlots().find(s => !orbitCaps.has(s)) || null; }
+function grabOrbitFrame() {
+  if (!video.videoWidth) return null;
+  const W = video.videoWidth, H = video.videoHeight;
+  const c = document.createElement('canvas'); c.width = W; c.height = H;
+  c.getContext('2d').drawImage(video, 0, 0, W, H);
+  const fr = { canvas: c, W, H, sharpness: frameSharpness(c) };
+  const slot = nextOrbitSlot() || 'back'; // all three filled: refresh 'back' if sharper
+  const prev = orbitCaps.get(slot);
+  if (prev && fr.sharpness <= (prev.sharpness || 0)) return null;
+  orbitCaps.set(slot, fr);
+  lastOrbitAt = performance.now();
+  refreshSlotChips();
+  return slot;
+}
+function maybeOrbitTimed(now) {
+  if (!fullOrbit || !camStream || importBusy || latestLM) return;
+  if (lastTrackedYaw === null || Math.abs(lastTrackedYaw) < 0.55) return; // must have turned past profile
+  if (now - lastTrackedAt < 900 || now - lastTrackedAt > 6000) return;
+  if (now - lastOrbitAt < 1100) return;
+  const slot = grabOrbitFrame();
+  if (slot) status(`Full orbit: captured ${SLOT_LABEL[slot]} (timed — keep turning slowly).`);
+}
 
 function slotForRatio(r, p) {
   // user-perspective labels: raw ratio < 0 means the user turned to THEIR right
@@ -339,6 +395,7 @@ function slotForRatio(r, p) {
   // ~25° face-up ≈ -0.18, ~25° face-down ≈ +0.68 — measured on real landmarks)
   if (p !== null && p !== undefined && Math.abs(r) < 0.22) {
     if (p < 0.02) return 'faceUp';
+    if (p > 0.82) return 'crown';      // extreme face-down: camera sees the top of the head
     if (p > 0.50) return 'faceDown';
   }
   const a = Math.abs(r);
@@ -355,6 +412,7 @@ const SLOT_POSE = {
   leftProfile:   { yaw: 0.85,  yawTol: 0.24, pitch: 0.25,  pitchTol: 9 },
   faceUp:        { yaw: 0,     yawTol: 0.20, pitch: -0.18, pitchTol: 0.22 },
   faceDown:      { yaw: 0,     yawTol: 0.20, pitch: 0.68,  pitchTol: 0.22 },
+  crown:         { yaw: 0,     yawTol: 0.28, pitch: 0.95,  pitchTol: 0.18 },
 };
 const TOTAL_SLOTS = Object.keys(SLOT_POSE).length;
 function slotCloseness(slot, yaw, pitch) { // <= 1 means inside the slot's pose window
@@ -391,7 +449,7 @@ function pitchRatio(lm, aspect) {
 function refreshSlotChips() {
   document.querySelectorAll('.slot').forEach(el => {
     const s = el.dataset.slot;
-    el.classList.toggle('done', captures.has(s));
+    el.classList.toggle('done', captures.has(s) || orbitCaps.has(s));
     el.classList.toggle('next', !captures.has(s) && s === latestSlot);
   });
   document.querySelectorAll('.gz').forEach(el => {
@@ -405,16 +463,18 @@ function refreshSlotChips() {
 }
 function updateGuide() {
   const g = $('guide'); if (!g) return;
-  const has = s => captures.has(s);
+  const has = s => captures.has(s), hasO = s => orbitCaps.has(s);
   let txt;
-  if (!camStream) txt = 'Start the camera, then turn your head slowly — every angle captures itself.';
+  if (!camStream && !captures.size && !orbitCaps.size) txt = 'Start the camera (or import orbit photos), then turn slowly — every angle captures itself.';
   else if (!has('front')) txt = 'Look straight at the camera…';
   else if (!has('rightProfile')) txt = 'Now turn slowly to your RIGHT — hold the 45° and the full profile.';
-  else if (!has('leftProfile')) txt = 'Now turn slowly to your LEFT — hold the 45° and the full profile.';
+  else if (fullOrbit && !(hasO('backRight') && hasO('back'))) txt = 'Keep turning RIGHT past profile — back-of-head shots capture themselves (timed)…';
+  else if (!has('leftProfile')) txt = 'Now turn slowly to your LEFT — hold the 45° and the full profile.' + (fullOrbit && !hasO('backLeft') ? ' Keep going past profile for the back-left shot.' : '');
   else if (!has('right45') || !has('left45')) txt = 'Almost there — drift back through the 45° angles.';
   else if (!has('faceUp')) txt = 'Now tilt your face UP — chin raised, looking toward the ceiling…';
   else if (!has('faceDown')) txt = 'Now tilt your face DOWN — chin tucked, looking at the floor…';
-  else txt = 'All 7 angles captured ✓ — hit “Build head”.';
+  else if (fullOrbit && !has('crown')) txt = 'Last one: tilt fully DOWN until the camera sees the top of your head (crown)…';
+  else txt = `All ${TOTAL_SLOTS} angles${fullOrbit ? ' + back-of-head shots' : ''} captured ✓ — hit “Build head”.`;
   g.textContent = txt;
 }
 function updateGauge() {
@@ -448,6 +508,15 @@ function frameSharpness(canvas) {
   }
   return sum / (w * h);
 }
+function capFromLM(canvas, lm, W, H, yaw, pitch, slot) {
+  const pts = new Float32Array(478 * 3);
+  for (let i = 0; i < 478 && i < lm.length; i++) {
+    pts[i * 3] = lm[i].x * W;
+    pts[i * 3 + 1] = lm[i].y * H;
+    pts[i * 3 + 2] = lm[i].z * W;
+  }
+  return { canvas, pts, W, H, yaw, pitch, slot, sharpness: frameSharpness(canvas) };
+}
 function snapshotCapture(slot, dense = false) {
   if (!latestLM || !video.videoWidth) return null;
   const W = video.videoWidth, H = video.videoHeight;
@@ -455,13 +524,7 @@ function snapshotCapture(slot, dense = false) {
   if (dense) { c.width = 640; c.height = Math.round(640 * H / W); }
   else { c.width = W; c.height = H; }
   c.getContext('2d').drawImage(video, 0, 0, c.width, c.height);
-  const pts = new Float32Array(478 * 3);
-  for (let i = 0; i < 478 && i < latestLM.length; i++) {
-    pts[i * 3] = latestLM[i].x * W;
-    pts[i * 3 + 1] = latestLM[i].y * H;
-    pts[i * 3 + 2] = latestLM[i].z * W;
-  }
-  return { canvas: c, pts, W, H, yaw: latestYaw, pitch: latestPitch, slot, sharpness: frameSharpness(c) };
+  return capFromLM(c, latestLM, W, H, latestYaw, latestPitch, slot);
 }
 function stopSweep() {
   recording = false;
@@ -513,6 +576,46 @@ function maybeAutoCapture(now) {
   refreshSlotChips();
   if (isNew) status(`Auto-captured ${SLOT_LABEL[slot]} (${captures.size}/${TOTAL_SLOTS} angles).`);
 }
+function handleFaceResults(res) {
+  solverBusy = false;
+  if (stillResolver) { // an imported still photo is waiting on this result
+    const r = stillResolver; stillResolver = null;
+    const l = res.multiFaceLandmarks;
+    r(l && l[0] ? l[0] : null);
+    return;
+  }
+  const list = res.multiFaceLandmarks;
+  if (list && list[0]) {
+    latestLM = list[0];
+    latestYaw = yawRatio(latestLM);
+    latestPitch = pitchRatio(latestLM, video.videoHeight && video.videoWidth ? video.videoHeight / video.videoWidth : 4 / 3);
+    latestSlot = slotForRatio(latestYaw, latestPitch);
+    prevTrackedYaw = lastTrackedYaw; lastTrackedYaw = latestYaw; lastTrackedAt = performance.now();
+    $('yawReadout').textContent = `Yaw ${latestYaw >= 0 ? '+' : ''}${latestYaw.toFixed(2)} · Tilt ${latestPitch >= 0 ? '+' : ''}${latestPitch.toFixed(2)} → ${SLOT_LABEL[latestSlot]}`;
+    $('capture').disabled = false;
+  } else {
+    latestLM = null; latestSlot = null; latestPitch = null;
+    if (fullOrbit && lastTrackedYaw !== null && Math.abs(lastTrackedYaw) >= 0.55) {
+      $('yawReadout').textContent = 'Past profile — keep turning, back-of-head shots grab themselves…';
+    } else {
+      $('yawReadout').textContent = 'No face in frame — look at the camera.';
+      $('capture').disabled = true;
+    }
+    maybeOrbitTimed(performance.now());
+  }
+  updateGauge();
+  maybeAutoCapture(performance.now());
+  if ((recording || autoCap) && latestLM) collectDenseFrame(performance.now());
+  refreshSlotChips();
+}
+function ensureSolver() {
+  if (faceMeshSolver) return faceMeshSolver;
+  if (typeof FaceMesh === 'undefined') throw new Error('MediaPipe FaceMesh failed to load (network needed for CDN).');
+  faceMeshSolver = new FaceMesh({ locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/${f}` });
+  faceMeshSolver.setOptions({ maxNumFaces: 1, refineLandmarks: true, minDetectionConfidence: 0.5 });
+  faceMeshSolver.onResults(handleFaceResults);
+  return faceMeshSolver;
+}
 $('camStart').addEventListener('click', async () => {
   if (camStream) { // stop
     camStream.getTracks().forEach(t => t.stop());
@@ -531,35 +634,12 @@ $('camStart').addEventListener('click', async () => {
     camStream = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 1280 }, height: { ideal: 960 }, facingMode: 'user' }, audio: false });
     video.srcObject = camStream;
     await video.play();
-    if (!faceMeshSolver) {
-      faceMeshSolver = new FaceMesh({ locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/${f}` });
-      faceMeshSolver.setOptions({ maxNumFaces: 1, refineLandmarks: true, minDetectionConfidence: 0.5 });
-      faceMeshSolver.onResults(res => {
-        solverBusy = false;
-        const list = res.multiFaceLandmarks;
-        if (list && list[0]) {
-          latestLM = list[0];
-          latestYaw = yawRatio(latestLM);
-          latestPitch = pitchRatio(latestLM, video.videoHeight && video.videoWidth ? video.videoHeight / video.videoWidth : 4 / 3);
-          latestSlot = slotForRatio(latestYaw, latestPitch);
-          $('yawReadout').textContent = `Yaw ${latestYaw >= 0 ? '+' : ''}${latestYaw.toFixed(2)} · Tilt ${latestPitch >= 0 ? '+' : ''}${latestPitch.toFixed(2)} → ${SLOT_LABEL[latestSlot]}`;
-          $('capture').disabled = false;
-        } else {
-          latestLM = null; latestSlot = null; latestPitch = null;
-          $('yawReadout').textContent = 'No face in frame — look at the camera.';
-          $('capture').disabled = true;
-        }
-        updateGauge();
-        maybeAutoCapture(performance.now());
-        if ((recording || autoCap) && latestLM) collectDenseFrame(performance.now());
-        refreshSlotChips();
-      });
-    }
+    ensureSolver();
     $('camStart').textContent = 'Stop camera';
     status('Camera live. Turn your head slowly; capture each angle when the readout matches.');
     (function pump() {
       if (!camStream) return;
-      if (video.readyState >= 2 && !solverBusy) {
+      if (video.readyState >= 2 && !solverBusy && !importBusy) {
         solverBusy = true;
         faceMeshSolver.send({ image: video }).catch(() => { solverBusy = false; });
       }
@@ -599,9 +679,98 @@ window.addEventListener('keydown', e => {
   }
 });
 $('clearCaps').addEventListener('click', () => {
-  captures.clear();
+  captures.clear(); orbitCaps.clear();
+  lastOrbitAt = 0; lastTrackedYaw = null; prevTrackedYaw = null;
   denseFrames.length = 0; lastDenseAt = 0; lastDenseYaw = null; lastDensePitch = null; denseFullWarned = false;
   refreshSlotChips(); status('Captures and sweep frames cleared.');
+});
+
+$('tgl-orbit').addEventListener('change', e => {
+  fullOrbit = e.target.checked;
+  refreshSlotChips();
+  status(fullOrbit
+    ? 'Full orbit on — turn ALL the way around: back-of-head shots grab themselves (timed) once you pass profile, and a crown angle waits at full face-down.'
+    : 'Full orbit off — front-hemisphere capture only.');
+});
+$('orbitBtn').addEventListener('click', () => {
+  if (!camStream) { status('Start the camera first for live orbit shots — or import photos.', true); return; }
+  const slot = grabOrbitFrame();
+  status(slot ? `Captured ${SLOT_LABEL[slot]} (orbit shot — feeds hair/back coverage at build).` : 'That orbit shot was not sharper than the stored one.');
+});
+async function solveStill(canvas) {
+  const solver = ensureSolver();
+  for (let i = 0; i < 60 && solverBusy; i++) await new Promise(r => setTimeout(r, 20)); // let any live solve finish
+  return new Promise(resolve => {
+    let done = false;
+    const to = setTimeout(() => { if (!done) { done = true; stillResolver = null; resolve(null); } }, 10000);
+    stillResolver = lm => { if (!done) { done = true; clearTimeout(to); resolve(lm); } };
+    solverBusy = true;
+    solver.send({ image: canvas }).catch(() => { if (!done) { done = true; clearTimeout(to); stillResolver = null; solverBusy = false; resolve(null); } });
+  });
+}
+async function loadPhotoCanvas(file) {
+  let bmp = null;
+  try { bmp = await createImageBitmap(file, { imageOrientation: 'from-image' }); }
+  catch (e) { bmp = await createImageBitmap(file).catch(() => null); }
+  if (!bmp) return null;
+  const sc = Math.min(1, 1280 / Math.max(bmp.width, bmp.height));
+  const W = Math.max(2, Math.round(bmp.width * sc)), H = Math.max(2, Math.round(bmp.height * sc));
+  const c = document.createElement('canvas'); c.width = W; c.height = H;
+  c.getContext('2d').drawImage(bmp, 0, 0, W, H);
+  if (bmp.close) bmp.close();
+  return c;
+}
+async function importPhotos(files) {
+  if (importBusy) return;
+  const list = [...files].filter(f => f.type.startsWith('image/'));
+  if (!list.length) { status('No image files in that selection.', true); return; }
+  importBusy = true;
+  status(`Importing ${list.length} photo(s) — face-tracking each one…`);
+  let tracked = 0, failed = 0;
+  const untracked = [];
+  try {
+    ensureSolver();
+    for (const f of list) {
+      const cv = await loadPhotoCanvas(f);
+      if (!cv) { failed++; continue; }
+      const lm = await solveStill(cv);
+      if (lm) {
+        const W = cv.width, H = cv.height;
+        const yaw = yawRatio(lm), pitch = pitchRatio(lm, H / W);
+        const slot = slotForRatio(yaw, pitch);
+        const cap = capFromLM(cv, lm, W, H, yaw, pitch, slot);
+        const prev = captures.get(slot);
+        const close = slotCloseness(slot, yaw, pitch);
+        const better = !prev
+          || close < slotCloseness(slot, prev.yaw, prev.pitch) - 0.05
+          || (close < 1.2 && cap.sharpness > (prev.sharpness || 0) * 1.15);
+        if (better) captures.set(slot, cap);
+        if (denseFrames.length < DENSE_CAP) denseFrames.push({ ...cap, slot: 'sweep' });
+        tracked++;
+      } else untracked.push(cv);
+      if (list.length > 4) status(`Importing… ${tracked + untracked.length}/${list.length} photos processed.`);
+    }
+  } catch (e) {
+    status('Import failed: ' + e.message, true);
+  } finally { importBusy = false; }
+  const seq = ['backRight', 'back', 'backLeft'];
+  untracked.forEach((cv, i) => {
+    const slot = seq[Math.min(i, 2)];
+    const fr = { canvas: cv, W: cv.width, H: cv.height, sharpness: frameSharpness(cv) };
+    const prev = orbitCaps.get(slot);
+    if (!prev || fr.sharpness > (prev.sharpness || 0)) orbitCaps.set(slot, fr);
+  });
+  refreshSlotChips();
+  status(`Import done: ${tracked} photo(s) with faces fused into the build, ${untracked.length} back/top frame(s) for hair coverage, ${failed} unreadable. Hit “Build head”.`);
+}
+$('importBtn').addEventListener('click', () => $('photoFiles').click());
+$('photoFiles').addEventListener('change', e => {
+  importPhotos(e.target.files);
+  e.target.value = '';
+});
+document.addEventListener('dragover', e => { if (e.dataTransfer && [...e.dataTransfer.types].includes('Files')) e.preventDefault(); });
+document.addEventListener('drop', e => {
+  if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) { e.preventDefault(); importPhotos(e.dataTransfer.files); }
 });
 
 /* ----- small numeric helpers ----- */
@@ -974,7 +1143,7 @@ function buildHead() {
   const texViews = [...captures.entries()].map(([slot, v]) => ({ slot, ...v }));
   const views = [...texViews, ...denseFrames.map(v => ({ slot: 'sweep', ...v }))];
   if (!views.length) throw new Error('No captures yet — enable Auto-capture or record a sweep and turn your head.');
-  const yawViews = views.filter(v => v.slot !== 'faceUp' && v.slot !== 'faceDown');
+  const yawViews = views.filter(v => v.slot !== 'faceUp' && v.slot !== 'faceDown' && v.slot !== 'crown');
   let ref = views.find(v => v.slot === 'front')
     || (yawViews.length ? yawViews.reduce((a, b) => Math.abs(b.yaw) < Math.abs(a.yaw) ? b : a) : null)
     || views.reduce((a, b) => Math.abs(b.yaw) < Math.abs(a.yaw) ? b : a);

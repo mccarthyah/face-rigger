@@ -53,9 +53,12 @@
 
     <hr>
     <h2>Live camera build (Face ID-style)</h2>
-    <p class="sub">Capture <b>7 angles</b> — front, both 45°, both profiles, plus a moderate
-      face-up and face-down tilt (~30°, not full ceiling/floor) for the crown and under-chin.
-      Minimum 3 (front + both 45°). The back of the head is inferred (even Face ID never photographs it).
+    <p class="sub">Capture the front hemisphere — front, both 45°, both profiles, face-up/down
+      tilts, plus a <b>crown</b> shot at full face-down. Turn on <b>Full orbit</b> and keep turning
+      past profile: back-of-head shots grab themselves (timed) and tint the hair with your real
+      colour. Or walk around yourself with a phone (a helper holds it) and <b>import the photo
+      set</b> — tracked faces fuse into the build, back/top frames feed the hair.
+      Minimum 3 (front + both 45°).
       Current photo build covers: <b>front + right 45°</b> — profiles will sharpen the sides.
       No need to click anything mid-turn: enable <b>Auto-capture</b> or record a
       <b>sweep</b> and just rotate your head slowly — each angle grabs itself.
@@ -89,15 +92,25 @@
       <span class="slot" data-slot="left45">Left 45°</span>
       <span class="slot" data-slot="rightProfile">Right profile</span>
       <span class="slot" data-slot="leftProfile">Left profile</span>
+      <span class="slot orbit" data-slot="backRight">Back R 135°</span>
+      <span class="slot orbit" data-slot="back">Back</span>
+      <span class="slot orbit" data-slot="backLeft">Back L 135°</span>
       <span class="slot" data-slot="faceUp">Face up</span>
       <span class="slot" data-slot="faceDown">Face down</span>
+      <span class="slot" data-slot="crown">Crown</span>
     </div>
 
     <label class="check"><input type="checkbox" id="tgl-auto"> Auto-capture angles (hands-free)</label>
+    <label class="check"><input type="checkbox" id="tgl-orbit"> Full orbit — keep turning past profile for back-of-head + crown shots</label>
     <div class="row">
       <button id="camStart" type="button">Start camera</button>
       <button id="capture" type="button" disabled>Capture angle</button>
       <button id="sweepBtn" type="button">Record head sweep</button>
+      <button id="orbitBtn" type="button">Capture back/top shot</button>
+    </div>
+    <div class="row">
+      <button id="importBtn" type="button">Import orbit photos (iPhone walk-around)</button>
+      <input id="photoFiles" type="file" accept="image/*" multiple hidden>
     </div>
     <div class="row">
       <button id="buildHead" type="button" disabled>Build head from captures</button>
@@ -105,7 +118,8 @@
     </div>
 
     <p id="status" class="status" role="status"></p>
-    <p class="foot">Offline rebuild (more angles, best quality):
+    <p class="foot">Tip: drag &amp; drop orbit photos anywhere on the page to import them.
+      Offline rebuild (more angles, best quality):
       <code>python3 tools/reconstruct_from_photos.py photo1.jpg photo2.jpg …</code></p>
   </aside>
 </main>
