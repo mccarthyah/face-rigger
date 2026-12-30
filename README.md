@@ -204,6 +204,30 @@ can't see. To start: export one textured OBJ/PLY head scan (helper-scanned)
 and drop it in Drive/the repo — the importer then runs against that
 real file and the canonical assets are regenerated with measured depth.
 
+## Parametric generator (experimental, `tools/generate_head.py`)
+
+An alternative head builder that **creates its own 3D data** instead of
+triangulating landmarks: ring sections (cranium → face → jaw → neck) from
+the classical proportion canon (eye line at head middle, equal thirds,
+five-eye rule, ears brow-to-nose-base), Gaussian sculpt bumps for nose,
+brow, sockets, lips and chin, real ears, and a hair mass split by a
+hairline curve — so the back of the head and neck are real geometry, not
+the ellipsoid shell. It is similarity-aligned to the front photo's
+landmarks (median residual ~0.03 face-widths), textured by projecting
+every texel into the source photos, and reuses the same eyeball seating
+as the reconstruction. Output mirrors the canonical assets
+(`assets/generated/`, gitignored — regenerate with
+`python3 tools/generate_head.py`).
+
+Status: v1. Complete and recognisable, but the face follows canon
+proportions rather than a fitted likeness, texture is softer than the
+landmark atlas, and photo specular highlights can bake in. Next steps if
+pursued: per-person parameter fitting against landmarks/silhouettes,
+higher-res/delighted texture, and loader audits (material groups) in the
+web viewer and Godot before replacing the canonical build. Blender is
+not required for this route; the `bpy` wheel is available from PyPI if a
+sculpted template or Cycles previews are wanted later.
+
 ## GitHub Pages
 
 The playable web build is published at
