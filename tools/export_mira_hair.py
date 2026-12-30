@@ -3,9 +3,10 @@
 
 The source grooms (Cascade, Face framing, Loose curls, Nape, Soft hairline)
 hold ~30,730 strands × 43–57 points — far too much tube geometry to ship.
-This script keeps an evenly-strided subset (~2,200 strands), resamples each
-strand to 12 points, builds a 4-sided tube with radius scaled ×3 (to stay
-visible at web scale), and splits strands deterministically into three
+This script keeps an evenly-strided subset (~4,600 strands), resamples each
+strand to 12 points, builds a 3-sided tube with radius scaled ×8 (plus a
+root-bulk minimum radius) so the mass reads as solid hair at web scale —
+sparser/thinner settings look balding (user verdict, 2026-12-30), and splits strands deterministically into three
 shade groups (hair1/hair2/hair3) for a little colour variation.
 
 Output: assets/mira/hair.obj + hair.mtl (pipeline space, same mapping as
@@ -25,16 +26,16 @@ import bpy
 
 # per-object strand budgets (source counts in comments)
 BUDGETS = {
-    'Cascade': 460,        # 7,400 ×2
-    'Face framing': 340,   # 4,300 ×2
-    'Loose curls': 130,    # 425 ×2
-    'Nape': 280,           # 4,800
-    'Soft hairline': 240,  # 840 ×2
+    'Cascade': 800,        # 7,400 ×2
+    'Face framing': 600,   # 4,300 ×2
+    'Loose curls': 220,    # 425 ×2
+    'Nape': 500,           # 4,800
+    'Soft hairline': 420,  # 840 ×2
 }
 MAX_PTS = 12
-SIDES = 4
-RADIUS_SCALE = 4.0
-RADIUS_MIN = 0.0022
+SIDES = 3
+RADIUS_SCALE = 8.0
+RADIUS_MIN = 0.0042
 SHADES = ['hair1', 'hair2', 'hair3']
 SHADE_KD = {'hair1': (0.055, 0.028, 0.014), 'hair2': (0.10, 0.055, 0.028),
             'hair3': (0.16, 0.095, 0.05)}
@@ -68,7 +69,8 @@ def build_tubes(pts, radii):
     angs = np.pi / 4 + np.arange(SIDES) * (2 * np.pi / SIDES)
     verts, norms = [], []
     for i in range(P):
-        r = max(radii[i] * RADIUS_SCALE, RADIUS_MIN)
+        t = i / max(P - 1, 1)  # 0 root -> 1 tip: extra bulk at the root
+        r = max(radii[i] * RADIUS_SCALE, RADIUS_MIN * (1.35 - 0.75 * t))
         for a in angs:
             d = np.cos(a) * n1[i] + np.sin(a) * n2[i]
             verts.append(pts[i] + d * r)

@@ -186,10 +186,10 @@ function buildMiraMats(dir) {
     brow: new THREE.MeshStandardMaterial({ color: 0x3d2318, roughness: 0.56 }),
     lash: new THREE.MeshStandardMaterial({ color: 0x301b12, roughness: 0.53 }),
     hoop: new THREE.MeshStandardMaterial({ color: 0xefb56a, metalness: 1.0, roughness: 0.22 }),
-    hair: new THREE.MeshStandardMaterial({ color: 0x4a2c17, roughness: 0.85 }),
-    hair1: new THREE.MeshStandardMaterial({ color: 0x2e1a0e, roughness: 0.9 }),
-    hair2: new THREE.MeshStandardMaterial({ color: 0x4a2c17, roughness: 0.85 }),
-    hair3: new THREE.MeshStandardMaterial({ color: 0x6b4426, roughness: 0.85 }),
+    hair: new THREE.MeshStandardMaterial({ color: 0x57341d, roughness: 0.85 }),
+    hair1: new THREE.MeshStandardMaterial({ color: 0x3a2211, roughness: 0.9 }),
+    hair2: new THREE.MeshStandardMaterial({ color: 0x57341d, roughness: 0.85 }),
+    hair3: new THREE.MeshStandardMaterial({ color: 0x7a4e2a, roughness: 0.85 }),
     skin: new THREE.MeshStandardMaterial({ color: 0xd9a988, roughness: 0.65 }),
   };
 }

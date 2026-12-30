@@ -21,8 +21,9 @@ GitHub Pages under `docs/assets/mira/`.
   `face, lips, cavity, eye_l, eye_r, teeth_u, teeth_l, tongue, brow_l,
   brow_r, lash_l, lash_r, hoop_l, hoop_r` (373,496 tris).
 - `tools/export_mira_hair.py` — the hair grooms hold ~30,730 Curves strands
-  (43–57 pts each); thinned to 2,575 strands × 12 points as 4-sided tubes
-  (radius ×4) in three shade groups (`hair.obj`, 226,600 tris).
+  (43–57 pts each); thinned to 4,622 strands × 12 points as 3-sided tubes
+  (radius ×8 plus root bulk, three shade groups; `hair.obj`, 305,052 tris).
+  Sparser/thinner settings looked balding in the viewer — keep the density.
 - The web viewer offers Mira as a third selectable model; the published
   copy lives in `docs/assets/mira/` (regenerate with
   `./tools/sync_pages.sh`). Preview renders:
